@@ -8,7 +8,7 @@ name: Build Hispa-OptiScaler-DLSS5
 on:
   workflow_dispatch:
   push:
-    branches: [ "main", "dlss-neural-rendering", "master", "v1.0.4-dev1", "v1.0.4-dev2", "v1.0.4-dev3", "v1.0.4-dev4", "v1.0.4-dev5", "v1.0.4-dev6", "v1.0.4-dev7", "v1.0.4-dev8", "v1.0.4-dev9", "v1.0.4-dev10", "v1.0.4-dev11", "v1.0.4-dev12", "v1.0.4-dev13", "v1.0.4-dev14", "v1.0.4-dev15" ]
+    branches: [ "main", "dlss-neural-rendering", "master", "v1.0.4-dev1", "v1.0.4-dev2", "v1.0.4-dev3", "v1.0.4-dev4", "v1.0.4-dev5", "v1.0.4-dev6", "v1.0.4-dev7", "v1.0.4-dev8", "v1.0.4-dev9", "v1.0.4-dev10", "v1.0.4-dev11", "v1.0.4-dev12", "v1.0.4-dev13", "v1.0.4-dev14", "v1.0.4-dev15", "v1.0.4-dev16" ]
     
 env:
   # Path to the solution file relative to the root of the project.
@@ -134,6 +134,30 @@ jobs:
         
     - name: Add MSBuild to PATH
       uses: microsoft/setup-msbuild@v2
+
+    - name: Compile Custom HLSL Shaders (DXIL)
+      working-directory: ${{ env.GITHUB_WORKSPACE }}
+      shell: powershell
+      run: |
+        $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        if (-not $dxc) { Write-Error "dxc.exe not found in Windows SDK"; exit 1 }
+        $hlsl = ".\OptiScaler\shaders\dlssnr\precompile\dlssnr_image_adjust.hlsl"
+        $cso  = ".\OptiScaler\shaders\dlssnr\precompile\dlssnr_image_adjust_Shader.cso"
+        $hdr  = ".\OptiScaler\shaders\dlssnr\precompile\dlssnr_image_adjust_Shader.h"
+        & $dxc -T cs_6_0 -E CSMain -O3 -Fo $cso $hlsl
+        if ($LASTEXITCODE -ne 0) { Write-Error "dxc.exe failed compiling $hlsl"; exit 1 }
+        $bytes = [IO.File]::ReadAllBytes((Resolve-Path $cso))
+        $sb = New-Object Text.StringBuilder
+        [void]$sb.AppendLine("#pragma once")
+        [void]$sb.AppendLine("inline static const unsigned char dlssnr_image_adjust_cso[] = {")
+        for ($i = 0; $i -lt $bytes.Length; $i += 16) {
+            $end = [Math]::Min($i + 15, $bytes.Length - 1)
+            $line = ($bytes[$i..$end] | ForEach-Object { "0x{0:x2}" -f $_ }) -join ", "
+            [void]$sb.AppendLine("    $line,")
+        }
+        [void]$sb.AppendLine("};")
+        [IO.File]::WriteAllText((Resolve-Path $hdr), $sb.ToString(), (New-Object Text.UTF8Encoding($false)))
+        Write-Output "Compiled $hlsl -> $hdr ($($bytes.Length) bytes)"
 
     - name: Build Forwarder and Solution
       working-directory: ${{env.GITHUB_WORKSPACE}}

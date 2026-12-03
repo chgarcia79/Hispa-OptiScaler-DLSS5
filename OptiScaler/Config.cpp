@@ -274,6 +274,8 @@ bool Config::Reload(std::filesystem::path iniPath)
             FpsLimitLiveApply.set_from_config(readBool("Framerate", "LiveApply"));
             FpsLimitSingleReflexOwner.set_from_config(readBool("Framerate", "SingleReflexOwner"));
             FpsLimitUseFgMultiplier.set_from_config(readBool("Framerate", "UseFgMultiplier"));
+            FpsLimitDeJitter.set_from_config(readBool("Framerate", "DeJitter"));
+            FpsLimitDeJitterWindow.set_from_config(readInt("Framerate", "DeJitterWindow"));
         }
 
         // FSR Common
@@ -463,6 +465,13 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrSpatialOffsetY.set_from_config(readFloat("DlssNr", "SpatialOffsetY"));
             DlssNrSpatialShiftX.set_from_config(readFloat("DlssNr", "SpatialShiftX"));
             DlssNrSpatialShiftY.set_from_config(readFloat("DlssNr", "SpatialShiftY"));
+            DlssNrSpatialSmoothCurve.set_from_config(readBool("DlssNr", "SpatialSmoothCurve"));
+            DlssNrVitReuseCopyFp8.set_from_config(readBool("DlssNr", "VitReuseCopyFp8"));
+            DlssNrImageExposure.set_from_config(readFloat("DlssNr", "NrExposure"));
+            DlssNrImageBrightness.set_from_config(readFloat("DlssNr", "NrBrightness"));
+            DlssNrImageContrast.set_from_config(readFloat("DlssNr", "NrContrast"));
+            DlssNrImageGamma.set_from_config(readFloat("DlssNr", "NrGamma"));
+            DlssNrImageSaturation.set_from_config(readFloat("DlssNr", "NrSaturation"));
             DlssNrSpatialShowCenter.set_from_config(readBool("DlssNr", "SpatialShowCenter"));
             DlssNrSpatialShowWork.set_from_config(readBool("DlssNr", "SpatialShowWork"));
             for (unsigned int i = 0; i < std::size(DlssNrPassOverrides); ++i)
@@ -1407,6 +1416,10 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->FpsLimitSingleReflexOwner.value_for_config()).c_str());
         ini.SetValue("Framerate", "UseFgMultiplier",
                      GetBoolValue(Instance()->FpsLimitUseFgMultiplier.value_for_config()).c_str());
+        ini.SetValue("Framerate", "DeJitter",
+                     GetBoolValue(Instance()->FpsLimitDeJitter.value_for_config()).c_str());
+        ini.SetValue("Framerate", "DeJitterWindow",
+                     GetIntValue(Instance()->FpsLimitDeJitterWindow.value_for_config()).c_str());
     }
 
     // Output Scaling
@@ -1603,6 +1616,13 @@ bool Config::SaveIni()
     ini.SetValue("DlssNr", "SpatialOffsetY", GetFloatValue(Instance()->DlssNrSpatialOffsetY.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SpatialShiftX", GetFloatValue(Instance()->DlssNrSpatialShiftX.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SpatialShiftY", GetFloatValue(Instance()->DlssNrSpatialShiftY.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "SpatialSmoothCurve", GetBoolValue(Instance()->DlssNrSpatialSmoothCurve.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "VitReuseCopyFp8", GetBoolValue(Instance()->DlssNrVitReuseCopyFp8.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "NrExposure", GetFloatValue(Instance()->DlssNrImageExposure.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "NrBrightness", GetFloatValue(Instance()->DlssNrImageBrightness.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "NrContrast", GetFloatValue(Instance()->DlssNrImageContrast.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "NrGamma", GetFloatValue(Instance()->DlssNrImageGamma.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "NrSaturation", GetFloatValue(Instance()->DlssNrImageSaturation.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SpatialShowCenter", GetBoolValue(Instance()->DlssNrSpatialShowCenter.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SpatialShowWork", GetBoolValue(Instance()->DlssNrSpatialShowWork.value_for_config()).c_str());
     for (unsigned int i = 0; i < std::size(Instance()->DlssNrPassOverrides); ++i)

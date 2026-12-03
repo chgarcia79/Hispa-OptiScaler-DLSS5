@@ -582,6 +582,13 @@ class Config
     CustomOptional<float> DlssNrSpatialOffsetY { 0.0f };
     CustomOptional<float> DlssNrSpatialShiftX { 0.0f };
     CustomOptional<float> DlssNrSpatialShiftY { 0.0f };
+    CustomOptional<bool> DlssNrSpatialSmoothCurve { false };
+    CustomOptional<bool> DlssNrVitReuseCopyFp8 { false };
+    CustomOptional<float> DlssNrImageExposure { 0.0f };
+    CustomOptional<float> DlssNrImageBrightness { 0.0f };
+    CustomOptional<float> DlssNrImageContrast { 1.0f };
+    CustomOptional<float> DlssNrImageGamma { 1.0f };
+    CustomOptional<float> DlssNrImageSaturation { 1.0f };
     CustomOptional<bool> DlssNrSpatialShowCenter { false };
     CustomOptional<bool> DlssNrSpatialShowWork { false };
     CustomOptional<bool> DlssNrMatchGuides { true };
@@ -1032,6 +1039,8 @@ class Config
     CustomOptional<bool> FpsLimitLiveApply { false };
     CustomOptional<bool> FpsLimitSingleReflexOwner { true };
     CustomOptional<bool> FpsLimitUseFgMultiplier { true };
+    CustomOptional<bool> FpsLimitDeJitter { false };
+    CustomOptional<int> FpsLimitDeJitterWindow { 9 };
 
     // HDR
     CustomOptional<bool> ForceHDR { false };

@@ -30,6 +30,7 @@
 #include <nvapi/fakenvapi.h>
 #include <hooks/Reflex_Hooks.h>
 #include <hooks/FpsLimitSync.h>
+#include <misc/VsyncOverridePolicy.h>
 
 #include <version_check.h>
 
@@ -2844,7 +2845,8 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
         }
 
         // DLSS -----------------
-        if ((config->DLSSEnabled.value_or_default() && currentBackend == Upscaler::DLSS &&
+        if ((config->DLSSEnabled.value_or_default() &&
+             (currentBackend == Upscaler::DLSS || currentBackend == Upscaler::DLSS_on12) &&
              currentFeature->Version().major > 2) ||
             usesDlssd)
         {
@@ -4148,6 +4150,13 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         state.currentFGSwapchain != nullptr && StreamlineProxy::LoadStreamline() && fgOutput)
     {
         ImGui::SeparatorText("Frame Generation (DLSSG)");
+
+        if (state.hagsWarning)
+        {
+            ImGui::TextColored(toneMapColor(ImVec4(1.0f, 0.35f, 0.2f, 1.0f)), "%s",
+                               HagsPolicy::DisabledWarningMessage);
+            ImGui::Spacing();
+        }
 
         if (state.activeFgNvngx == FGNvngxReplacement::None && state.isHdrActive)
         {
@@ -6844,6 +6853,18 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
             ScopedIndent indent {};
             ImGui::Spacing();
 
+            const bool externalFgActive =
+                config->FGNativePassthrough.value_or_default() && state.activeFgInput != FGInput::NoFG;
+            const bool vsyncOverrideApplies = VsyncOverridePolicy::AppliesInMode(externalFgActive);
+            if (!vsyncOverrideApplies)
+            {
+                ImGui::TextColored(toneMapColor(ImVec4(1.0f, 0.8f, 0.3f, 1.0f)), "%s",
+                                   VsyncOverridePolicy::ExternalModeMessage);
+                ImGui::Spacing();
+            }
+
+            ImGui::BeginDisabled(!vsyncOverrideApplies);
+
             auto forceVsyncOn = config->ForceVsync.has_value() && config->ForceVsync.value();
             auto forceVsyncOff = config->ForceVsync.has_value() && !config->ForceVsync.value();
             bool vsyncChanged = false;
@@ -6931,6 +6952,8 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
             }
 
             ShowHelpMarker("Force V-Sync On/Off & Sync Interval options");
+
+            ImGui::EndDisabled();
 
             if (vsyncChanged && state.activeFgOutput == FGOutput::XeFG && state.currentFG != nullptr)
             {

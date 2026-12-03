@@ -407,6 +407,12 @@
     <ClInclude Include="misc\FrameLimitPolicy.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="misc\HagsPolicy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="misc\VsyncOverridePolicy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="misc\GameRootSearch.h">
       <Filter>Header Files</Filter>
     </ClInclude>

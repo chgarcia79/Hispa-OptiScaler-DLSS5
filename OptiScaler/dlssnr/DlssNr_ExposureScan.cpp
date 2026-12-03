@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "DlssNr_ExposureScan.h"
+#include "DlssNr_ExposureScanGate.h"
 
 #include <Config.h>
 #include <shaders/dlssnr/DlssNr_MipSubresource.h>
@@ -296,7 +297,7 @@ void Adopt(ID3D12Resource* resource, const std::string& shape, unsigned int byte
 
 void NoteResource(const D3D12_RESOURCE_DESC* desc, ID3D12Resource* resource)
 {
-    if (!Config::Instance()->DlssNrEnabled.value_or_default())
+    if (!DlssNrExposureScanGate::Wanted(Config::Instance()->DlssNrEnabled.value_or_default(), Wanted()))
         return;
 
     if (desc == nullptr || resource == nullptr)
@@ -375,7 +376,11 @@ void NoteUav(ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d
 void Tick(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList)
 {
     if (!Wanted())
+    {
+        if (!g_scan.tracked.empty())
+            ReleaseTrackedResources();
         return;
+    }
 
     if (device == nullptr || cmdList == nullptr)
         return;

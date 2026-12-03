@@ -47,6 +47,7 @@
 #include <magic_enum.hpp>
 #include <version_check.h>
 #include <misc/IdentifyGpu.h>
+#include <misc/HagsPolicy.h>
 #include <dlssnr/DlssNr_DriverGate.h>
 #include <sha1/sha1.hpp>
 
@@ -1736,9 +1737,35 @@ void CheckMemoryForProxies()
     NVNGXProxy::InitNVNGX();
 }
 
+static HagsPolicy::HagsState ReadRealHagsStateFromRegistry()
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", 0, KEY_READ, &key) !=
+        ERROR_SUCCESS)
+        return HagsPolicy::HagsState::Unknown;
+
+    DWORD value = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(value);
+    const bool exists =
+        RegQueryValueExW(key, L"HwSchMode", nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) == ERROR_SUCCESS &&
+        type == REG_DWORD;
+    RegCloseKey(key);
+    return HagsPolicy::FromRegistryValue(exists, value);
+}
+
 DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
 {
     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+
+    if (!State::Instance().isRunningOnLinux)
+        State::Instance().hagsState = ReadRealHagsStateFromRegistry();
+
+    State::Instance().hagsWarning =
+        HagsPolicy::ShouldWarn(State::Instance().isRunningOnLinux, State::Instance().hagsState);
+    LOG_INFO("HAGS (hardware-accelerated GPU scheduling): {}", HagsPolicy::StateName(State::Instance().hagsState));
+    if (State::Instance().hagsWarning)
+        LOG_WARN("HAGS is disabled in Windows; DLSS Frame Generation / MFG requires HAGS enabled.");
 
     // NR needs driver 610.88+ on Windows (616.64+ recommended). A volatile off keeps every NR path disabled
     // without rewriting the user's INI, and survives profile reloads (set_from_config never replaces a value

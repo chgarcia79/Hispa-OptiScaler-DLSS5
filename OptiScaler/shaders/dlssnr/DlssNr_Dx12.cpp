@@ -41,6 +41,7 @@
 #include "DlssNr_PassBorrowBridge.h"
 #include <dlssnr/DlssNr_NativeBlend.h>
 #include "precompile/DlssNr_Shader.h"
+#include "precompile/dlssnr_image_adjust_Shader.h"
 #include "precompile/dlssnr_residual_Shader.h"
 #include "../output_scaling/OS_Dx12.h"
 
@@ -1660,6 +1661,16 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
         LOG_WARN("[{0}] Re-apply compute pipeline unavailable", _name);
     }
 
+    if (sizeof(dlssnr_image_adjust_cso) > 16)
+    {
+        if (!CreateComputePipeline(InDevice, &_imageAdjustPipelineState, dlssnr_image_adjust_cso,
+                                   sizeof(dlssnr_image_adjust_cso), nullptr))
+        {
+            _imageAdjustPipelineState = nullptr;
+            LOG_WARN("[{0}] Live SDR image-adjust compute pipeline unavailable", _name);
+        }
+    }
+
     _init = InitHeaps(InDevice, _frameHeaps, DLSSNR_NUM_OF_HEAPS);
 }
 
@@ -1743,6 +1754,12 @@ DlssNr_Dx12::~DlssNr_Dx12()
         _reapplyPipelineState->Release();
         _reapplyPipelineState = nullptr;
     }
+
+    if (_imageAdjustPipelineState != nullptr)
+    {
+        _imageAdjustPipelineState->Release();
+        _imageAdjustPipelineState = nullptr;
+    }
 }
 
 bool DlssNr_Dx12::DispatchReapplyPass(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InSource,
@@ -1773,6 +1790,40 @@ bool DlssNr_Dx12::DispatchReapplyPass(ID3D12GraphicsCommandList* InCmdList, ID3D
     InCmdList->SetPipelineState(_reapplyPipelineState);
     InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
     InCmdList->Dispatch((width + _numThreadsX - 1) / _numThreadsX, (height + _numThreadsY - 1) / _numThreadsY, 1);
+    return true;
+}
+
+bool DlssNr_Dx12::DispatchImageAdjustPass(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InOutTarget,
+                                          const DlssNr::ImageAdjust::Params& params)
+{
+    if (!_init || _imageAdjustPipelineState == nullptr || InCmdList == nullptr || _device == nullptr ||
+        InOutTarget == nullptr || params.width == 0 || params.height == 0)
+        return false;
+
+    const uint32_t slot = _heapIndex;
+    _heapIndex = (_heapIndex + 1) % DLSSNR_NUM_OF_HEAPS;
+    FrameDescriptorHeap& currentHeap = _frameHeaps[slot];
+
+    for (uint32_t i = 0; i < kSrvCount; ++i)
+        DlssNr::MipSubresource::CreateTopMipSrv(_device, InOutTarget, currentHeap.GetSrvCPU(i));
+    for (uint32_t i = 0; i < kUavCount; ++i)
+        DlssNr::MipSubresource::CreateTopMipUav(_device, InOutTarget, currentHeap.GetUavCPU(i));
+
+    if (!CreateConstantsBuffer(_device, _constantBuffers[slot], params, currentHeap.GetCbvCPU(0)))
+        return false;
+
+    D3D12_RESOURCE_BARRIER uavBarrier {};
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = InOutTarget;
+    InCmdList->ResourceBarrier(1, &uavBarrier);
+
+    ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
+    InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
+    InCmdList->SetComputeRootSignature(_rootSignature);
+    InCmdList->SetPipelineState(_imageAdjustPipelineState);
+    InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
+    InCmdList->Dispatch((params.width + _numThreadsX - 1) / _numThreadsX,
+                        (params.height + _numThreadsY - 1) / _numThreadsY, 1);
     return true;
 }
 
@@ -3134,6 +3185,13 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 depthIn, target, workWidth, workHeight, width, height, g_nr.guideMvScaleX * mvToWorkX,
                 g_nr.guideMvScaleY * mvToWorkY, dispatchResolveLambda, TransitionTarget,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+
+        if (resolved && !residualAcrossRr && resolveTarget != nullptr)
+        {
+            const auto imgAdjust = DlssNr::ImageAdjust::ReadFromConfig(cfg, width, height);
+            if (DlssNr::ImageAdjust::HasActiveImageAdjustments(imgAdjust))
+                DispatchImageAdjustPass(cmdList, resolveTarget, imgAdjust);
         }
 
         if (residualAcrossRr)

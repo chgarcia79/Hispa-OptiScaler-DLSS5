@@ -5,6 +5,8 @@
 #include "State.h"
 #include "hooks/Reflex_Hooks.h"
 #include "misc/FrameLimitPolicy.h"
+#include "low_latency/low_latency_tech/dejitter_interval.h"
+#include "smoothing/SmoothingConfig.h"
 // #include "hooks/D3D11Hooks.h"
 
 inline uint64_t FrameLimit::get_timestamp()
@@ -76,11 +78,19 @@ void FrameLimit::sleep(bool fgActive, uint32_t fgInterpolatedCount)
         min_interval_us *= multiplier;
 
         static uint64_t previous_frame_time = 0;
+        static OptiDeJitter::MedianIntervalFilter deJitterFilter;
         uint64_t current_time = get_timestamp();
-        uint64_t frame_time = current_time - previous_frame_time;
-        if (frame_time < 1000 * min_interval_us)
+        uint64_t frame_time = previous_frame_time > 0 ? (current_time - previous_frame_time) : 0;
+
+        uint64_t target_ns = min_interval_us * 1000ULL;
+        const auto smoothCfg = OptiSmoothing::Clamp(Config::Instance()->FpsLimitDeJitter.value_or_default(),
+                                                    Config::Instance()->FpsLimitDeJitterWindow.value_or_default());
+        if (smoothCfg.deJitterEnabled && previous_frame_time > 0)
+            target_ns = deJitterFilter.NextTargetNs(target_ns, frame_time, smoothCfg.deJitterWindow);
+
+        if (frame_time < target_ns)
         {
-            if (auto res = combined_sleep(min_interval_us * 1000 - frame_time); res)
+            if (auto res = combined_sleep(static_cast<int64_t>(target_ns - frame_time)); res)
                 LOG_ERROR("Sleep command failed: {}", res);
         }
         previous_frame_time = get_timestamp();

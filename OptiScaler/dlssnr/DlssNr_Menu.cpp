@@ -8,6 +8,7 @@
 #include "DlssNr.h"
 #include "DlssNr_DriverGate.h"
 #include "DlssNr_ExposureScan.h"
+#include "DlssNr_MenuImageAdjustSection.h"
 #include "DlssNr_MenuDepthFadeSection.h"
 #include "DlssNr_MenuStabilitySection.h"
 #include "DlssNr_MenuNvfp4Section.h"
@@ -1369,6 +1370,9 @@ void RenderMenu(Config* config, float menuResScale)
             HelpMarker("Where the wipe cuts. Left of it is the frame as the upscaler produced it,"
                            "\nright of it is the frame the model edited.");
         }
+
+        DlssNr::MenuImageAdjust::RenderSection(config);
+        ImGui::Spacing();
 
         static const char* debugNames[] = { "Off", "Proxy (what the model sees)", "Model output (raw)",
                                             "Difference (amplified)", "Depth Fade Mask" };

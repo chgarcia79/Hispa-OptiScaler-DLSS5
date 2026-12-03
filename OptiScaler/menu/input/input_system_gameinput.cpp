@@ -1,8 +1,6 @@
 #include "pch.h"
 #include "input_system_internal.h"
 
-#include <detours/detours.h>
-
 namespace OptiInput
 {
 namespace
@@ -29,112 +27,25 @@ void RefreshGameInputModuleStateLocked()
 
     _state.GameInputCreateExportFound = GetProcAddress(_state.GameInputModule, GameInputCreateExportName) != nullptr;
 }
-
-bool InstallGameInputCreateHookLocked()
-{
-    if (_state.GameInputCreateHookInstalled)
-        return true;
-
-    if (_state.GameInputCreateHookAttempted)
-        return false;
-
-    if (_state.GameInputModule == nullptr)
-        return false;
-
-    FARPROC proc = GetProcAddress(_state.GameInputModule, GameInputCreateExportName);
-
-    if (proc == nullptr)
-    {
-        _state.GameInputCreateExportFound = false;
-        return false;
-    }
-
-    _state.GameInputCreateExportFound = true;
-    _state.GameInputCreateHookAttempted = true;
-    o_GameInputCreate = reinterpret_cast<GameInputCreate_t>(proc);
-
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-    DetourAttach(reinterpret_cast<PVOID*>(&o_GameInputCreate), hkGameInputCreate);
-
-    const LONG result = DetourTransactionCommit();
-
-    _state.GameInputCreateHookInstalled = result == NO_ERROR;
-
-    if (!_state.GameInputCreateHookInstalled)
-    {
-        LOG_WARN("GameInputCreate hook installation failed result:{}", result);
-        o_GameInputCreate = nullptr;
-    }
-
-    return _state.GameInputCreateHookInstalled;
-}
 } // namespace
 
 void UpdateGameInputIntegrationLocked()
 {
     RefreshGameInputModuleStateLocked();
 
-    if (_state.GameInputModuleLoaded && _state.GameInputCreateExportFound)
-        InstallGameInputCreateHookLocked();
+    // GameInputCreate is deliberately not patched (PR #419): patching on the present/XeFG thread while the game
+    // loads GameInput.dll concurrently on another thread caused access violations at GameInput.dll+0x3880 (KCD2).
 }
 
 void RemoveGameInputHooksLocked()
 {
-    if (!_state.GameInputCreateHookInstalled || o_GameInputCreate == nullptr)
-    {
-        _state.GameInputCreateHookInstalled = false;
-        o_GameInputCreate = nullptr;
-        return;
-    }
-
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-    DetourDetach(reinterpret_cast<PVOID*>(&o_GameInputCreate), hkGameInputCreate);
-
-    const LONG result = DetourTransactionCommit();
-
-    if (result != NO_ERROR)
-        LOG_WARN("GameInputCreate hook removal completed with result:{}", result);
-
     _state.GameInputCreateHookInstalled = false;
     o_GameInputCreate = nullptr;
 }
 
 HRESULT WINAPI hkGameInputCreate(void** gameInput)
 {
-    {
-        std::unique_lock lock(_state.Mutex);
-        _state.GameInputCreateCallCount++;
-    }
-
-    HRESULT result = E_NOTIMPL;
-
-    if (o_GameInputCreate != nullptr)
-    {
-        ScopedHookBypass bypass;
-        result = o_GameInputCreate(gameInput);
-    }
-
-    {
-        std::unique_lock lock(_state.Mutex);
-
-        _state.GameInputLastCreateResult = result;
-
-        if (SUCCEEDED(result))
-        {
-            _state.GameInputCreateSucceededCount++;
-
-            if (gameInput != nullptr && *gameInput != nullptr)
-                _state.GameInputInterfaceSeen = true;
-        }
-        else
-        {
-            _state.GameInputCreateFailedCount++;
-        }
-    }
-
-    return result;
+    return o_GameInputCreate != nullptr ? o_GameInputCreate(gameInput) : E_NOTIMPL;
 }
 
 } // namespace OptiInput

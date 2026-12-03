@@ -3,6 +3,7 @@
 
 #include "misc/Quirks.h"
 #include "misc/SkipSpoof.h"
+#include "misc/HagsPolicy.h"
 #include "framegen/IFGFeature_Dx12.h"
 #include <inputs/FG/Streamline_Inputs_Dx12.h>
 #include <inputs/FG/Streamline_Inputs_Sl1_Dx12.h>
@@ -264,6 +265,9 @@ class State
 
     // Linux checks
     bool isRunningOnLinux = false;
+    HagsPolicy::HagsState hagsState = HagsPolicy::HagsState::Unknown;
+    bool hagsWarning = false;
+    uint64_t lastFeatureRebuildTick = 0;
 
     // Other checks
     WorkingMode workingMode = WorkingMode::Other;

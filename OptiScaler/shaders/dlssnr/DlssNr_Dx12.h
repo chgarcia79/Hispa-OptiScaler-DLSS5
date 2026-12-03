@@ -18,6 +18,7 @@
 //   Resolve  proxy + model answer + untouched copy -> the frame, edited
 
 #include "DlssNr_Common.h"
+#include <dlssnr/DlssNr_ImageAdjust.h>
 
 #include <d3d12.h>
 #include <d3dx/d3dx12.h>
@@ -70,6 +71,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
 
     ID3D12PipelineState* _residualPipelineState = nullptr;
     ID3D12PipelineState* _reapplyPipelineState = nullptr;
+    ID3D12PipelineState* _imageAdjustPipelineState = nullptr;
 
   public:
     DlssNr_Dx12(std::string InName, ID3D12Device* InDevice);
@@ -105,4 +107,6 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                               ID3D12Resource* InMotion, ID3D12Resource* OutTarget);
     bool DispatchReapplyPass(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InSource, ID3D12Resource* InModel,
                              ID3D12Resource* OutTarget, uint32_t width, uint32_t height, float gain);
+    bool DispatchImageAdjustPass(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InOutTarget,
+                                 const DlssNr::ImageAdjust::Params& params);
 };

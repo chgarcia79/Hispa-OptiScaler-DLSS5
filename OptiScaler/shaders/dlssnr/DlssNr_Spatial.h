@@ -19,12 +19,13 @@ struct Settings
     float workX = 90, workY = 90;
     float offsetX = 0, offsetY = 0;
     float shiftX = 0, shiftY = 0;
+    bool smoothCurve = false;
     bool operator==(const Settings& o) const
     {
         const auto same = [](float a, float b) { return a == b || (std::isnan(a) && std::isnan(b)); };
         return enabled == o.enabled && same(centerX, o.centerX) && same(centerY, o.centerY) && same(workX, o.workX) &&
                same(workY, o.workY) && same(offsetX, o.offsetX) && same(offsetY, o.offsetY) && same(shiftX, o.shiftX) &&
-               same(shiftY, o.shiftY);
+               same(shiftY, o.shiftY) && smoothCurve == o.smoothCurve;
     }
     bool operator!=(const Settings& o) const { return !(*this == o); }
 };
@@ -41,6 +42,7 @@ template <class ConfigLike> Settings ReadSettings(const ConfigLike& cfg)
     s.offsetY = cfg.DlssNrSpatialOffsetY.value_or_default();
     s.shiftX = cfg.DlssNrSpatialShiftX.value_or_default();
     s.shiftY = cfg.DlssNrSpatialShiftY.value_or_default();
+    s.smoothCurve = cfg.DlssNrSpatialSmoothCurve.value_or_default();
     return s;
 }
 

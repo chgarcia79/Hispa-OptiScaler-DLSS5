@@ -438,6 +438,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\dlssnr\DlssNr_Vk.h" />
     <ClInclude Include="dlssnr\DlssNrFeature_Vk.h" />
     <ClInclude Include="dlssnr\DlssNr_ExposureScan.h" />
+    <ClInclude Include="dlssnr\DlssNr_ExposureScanGate.h" />
+    <ClInclude Include="dlssnr\DlssNr_ImageAdjust.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuImageAdjustSection.h" />
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_image_adjust_Shader.h" />
     <ClInclude Include="shaders\render_ui\precompile\render_ui_pm_PShader.h" />
     <ClInclude Include="shaders\render_ui\precompile\render_ui_pm_VShader.h" />
     <ClInclude Include="shaders\render_ui\precompile\render_ui_PShader.h" />
@@ -703,6 +707,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="hooks\FpsLimitSync.h" />
     <ClInclude Include="hooks\StreamlineLogPrefs.h" />
     <ClInclude Include="misc\FrameLimitPolicy.h" />
+    <ClInclude Include="misc\HagsPolicy.h" />
+    <ClInclude Include="misc\VsyncOverridePolicy.h" />
+    <ClInclude Include="low_latency\low_latency_tech\dejitter_interval.h" />
+    <ClInclude Include="smoothing\SmoothingConfig.h" />
     <ClInclude Include="misc\GameRootSearch.h" />
     <ClInclude Include="State.h" />
     <ClInclude Include="upscalers\xess\XeSSFeature_Dx11on12.h" />

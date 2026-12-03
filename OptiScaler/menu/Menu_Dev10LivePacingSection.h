@@ -93,6 +93,20 @@ inline void RenderSection(::Config* config, float menuResScale)
     HelpTip("Mantiene el techo efectivo en FPS finales de pantalla dividiendo la espera\n"
             "por el factor real de fotogramas generados (2X..6X).");
 
+    bool deJitter = config->FpsLimitDeJitter.value_or_default();
+    if (ImGui::Checkbox("Suavizado DeJitter en Limitador FPS (Mediana)", &deJitter))
+        config->FpsLimitDeJitter = deJitter;
+    HelpTip("Suaviza el intervalo del limitador mediante la mediana reciente (descartando tirones >250ms)\n"
+            "para priorizar fluidez de frame-pacing sin anadir latencia extra.");
+
+    ImGui::BeginDisabled(!deJitter);
+    ImGui::PushItemWidth(140.0f * (std::max)(menuResScale, 0.5f));
+    int djWin = std::clamp(config->FpsLimitDeJitterWindow.value_or_default(), 5, 15);
+    if (ImGui::SliderInt("Ventana DeJitter (frames)", &djWin, 5, 15))
+        config->FpsLimitDeJitterWindow = std::clamp(djWin, 5, 15);
+    ImGui::PopItemWidth();
+    ImGui::EndDisabled();
+
     bool showLatency = config->ShowReflexInputLatency.value_or_default();
     if (ImGui::Checkbox("Mostrar Input Latency (ms) en Tiempos Reflex", &showLatency))
         config->ShowReflexInputLatency = showLatency;
