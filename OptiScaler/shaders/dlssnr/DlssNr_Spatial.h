@@ -1,5 +1,12 @@
 #pragma once
 
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
 #include "DlssNr_Common.h"
 #include "DlssNr_Foveation3Zone.h"
 #include "DlssNr_Guides.h"
@@ -11,13 +18,6 @@
 #include <cstring>
 #include <string>
 #include <utility>
-
-#ifdef min
-#undef min
-#endif
-#ifdef max
-#undef max
-#endif
 
 namespace DlssNr::Spatial
 {
