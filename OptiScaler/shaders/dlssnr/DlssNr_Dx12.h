@@ -18,6 +18,8 @@
 //   Resolve  proxy + model answer + untouched copy -> the frame, edited
 
 #include "DlssNr_Common.h"
+#include "DlssNr_Foveation3Zone.h"
+#include "DlssNr_Spatial.h"
 #include <dlssnr/DlssNr_ImageAdjust.h>
 
 #include <d3d12.h>

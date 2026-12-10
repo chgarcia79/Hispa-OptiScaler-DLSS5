@@ -173,6 +173,9 @@
     <ClInclude Include="menu\Menu_NeuralSharpenSection.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="menu\Menu_XeMfgDynamicSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_Nvfp4Bridge.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -239,7 +242,13 @@
     <ClInclude Include="dlssnr\DlssNr_MenuDiagnosticsSection.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_MenuFoveation3ZoneSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_Spatial.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_Foveation3Zone.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_PassBorrowBridge.h">

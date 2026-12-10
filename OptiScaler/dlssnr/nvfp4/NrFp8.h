@@ -34,6 +34,7 @@ void Disable();
 bool Enabled();
 // The set of the evaluations that follow (0: none, the runtime's own records, nothing is counted). Call it between
 // evaluations only.
+// Uploads the records on first use and throws on upload failure, before arming the command list.
 // Only the specified command list may use these records. Other evaluations keep their own model.
 void UseSet(unsigned set, ID3D12GraphicsCommandList* commands);
 // Whether `set` was read (on false, *missing names the files).
@@ -47,6 +48,8 @@ unsigned long long Completed();
 void EndEvaluation(ID3D12GraphicsCommandList* commands) noexcept;
 // Frees our weights on `device`. Call only when the GPU can no longer be running command lists recorded with them.
 void ReleaseDevice(ID3D12Device* device);
+// Frees previously loaded FP8 weight buffers on `device` other than `keepSet` when no command list references them (#450).
+void ReleaseUnusedWeights(ID3D12Device* device, unsigned keepSet = 0);
 std::string Status(bool counters = false);
 void SetLog(void (*log)(const char* line));
 }

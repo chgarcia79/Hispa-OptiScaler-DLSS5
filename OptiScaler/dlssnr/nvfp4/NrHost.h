@@ -38,6 +38,7 @@ struct Options {
     std::string recordsName = "fp8_set";   // <records>/<recordsName><set>.txt and .bin
     std::vector<std::pair<std::filesystem::path, std::string>> kernels;   // folder, code ("" = the default code)
     std::string code;                   // default code; "" = by GPU architecture
+    std::filesystem::path fixes;        // kernel files here are used instead of the ones with the same name in `kernels` ("" = none)
     bool lab = false, barriersAll = false;
     unsigned layout = 3109;
     std::filesystem::path trace, report;
@@ -52,6 +53,8 @@ bool Requested(ID3D12Device* device = nullptr);
 Options FourBitOptions(const std::filesystem::path& assets, bool allowMixedOriginal);
 // INT8 uses the GPU's architecture and the kernels, plan and quantized records in int8/.
 Options Int8Options(const std::filesystem::path& folder);
+// INT8 Model B (Preset B small network, #454): kernels from int8Folder, modelB_i8.plan and int8_set<n> records from modelBFolder.
+Options Int8ModelBOptions(const std::filesystem::path& int8Folder, const std::filesystem::path& modelBFolder);
 // FP8 uses the GPU's architecture and the kernels, plan and FP8 records in fp8/.
 Options Fp8Options(const std::filesystem::path& folder);
 
@@ -76,6 +79,8 @@ private:
 
 // After the GPU can no longer run lists that used this device's objects.
 void ReleaseDevice(ID3D12Device* device);
+// Releases cached weight record buffers on `device` that are no longer referenced by any live Host (#450).
+void ReleaseUnusedRecords(ID3D12Device* device);
 void SetLog(void (*log)(const char* line));
 // The driver's own nvapi_QueryInterface where the process hooks it (NrPassBorrow::DriverQueryInterface); before the first Create.
 void SetDriverQuery(void* query);

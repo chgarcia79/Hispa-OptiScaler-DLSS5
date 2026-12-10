@@ -10,6 +10,19 @@
 
 namespace MenuNeuralSharpen
 {
+// Neural (BaBa) performance & anti-halo constants (janblade release/0.1.43):
+// - Groupshared 8x8 luma tile preload + flat-patch piecewise subtraction
+// - Neighbor highlight cap (4x pixel luma) preventing bright-speck haloing
+// - Unclamped output by default (false) avoiding extra saturate work and preserving pre-tonemap/HDR headroom
+inline constexpr float kBabaNeighborHighlightRatioCap = 4.0f;
+inline constexpr uint32_t kBabaTileGroupSize = 8u;
+inline constexpr bool kNeuralClampDefault = false;
+
+constexpr bool ShouldUseFastLinearPath(int configuredLinearMode, bool inputIsFloat, bool isHdr)
+{
+    return configuredLinearMode == 1 || (configuredLinearMode == 0 && (inputIsFloat || isHdr));
+}
+
 inline void HelpTip(const char* desc)
 {
     ImGui::SameLine();
@@ -31,8 +44,8 @@ inline void RenderRadioOptions(int32_t& sharpnessShader, ::Config* config)
 
     if (ImGui::RadioButton("Neural (BaBa)", &sharpnessShader, (int32_t) SharpenShader::BabaNeural))
         config->SharpnessShader = SharpenShader::BabaNeural;
-    HelpTip("Red neuronal ligera BaBa (solo luma, respeta HDR y evita fireflies).\n"
-            "0.50 de Sharpness equivale a la intensidad 1.0 original.");
+    HelpTip("Red neuronal rapida BaBa con precarga luma en tile 8x8 y limite 4x anti-fireflies.\n"
+            "Solo nitidez en luminancia (respeta color, SDR lineal y HDR). 0.50 = fuerza original 1.0.");
 
     ImGui::SameLine(0.0f, 6.0f);
 
@@ -55,6 +68,16 @@ inline void RenderParameters(::Config* config, bool isHdr)
         config->MotionSharpnessDebug = msDebug;
     HelpTip("Rojo: mas nitidez aplicada; Verde: nitidez reducida por movimiento.");
 
+    const int activeDebugView = shader == SharpenShader::BabaNeural
+                                    ? config->BabaNeuralDebugView.value_or_default()
+                                    : config->OptiSharpenDebugView.value_or_default();
+    if (activeDebugView != 0)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                           shader == SharpenShader::BabaNeural ? "Vista Debug activa en Neural (BaBa)"
+                                                               : "Vista Debug activa en OptiSharpen");
+    }
+
     const char* headerLabel =
         shader == SharpenShader::OptiSharpen ? "Parametros OptiSharpen" : "Parametros Neural (BaBa)";
     if (auto ch = ScopedCollapsingHeader(headerLabel); ch.IsHeaderOpen())
@@ -64,26 +87,28 @@ inline void RenderParameters(::Config* config, bool isHdr)
 
         if (shader == SharpenShader::BabaNeural)
         {
-            const char* models[] = { "Standard (A)", "Edge-enhancing (B)" };
+            const char* models[] = { "Model A (Standard)", "Model B (Edge-enhanced)" };
             int model = std::clamp(config->BabaNeuralModel.value_or_default(), 0, 1);
             if (ImGui::Combo("Modelo BaBa", &model, models, IM_ARRAYSIZE(models)))
                 config->BabaNeuralModel = model;
+            HelpTip("Model A: nitidez equilibrada estandar.\nModel B: realce adicional de contornos.");
 
             float edgeResp = std::clamp(config->BabaNeuralEdgeResponse.value_or_default(), -1.0f, 1.0f);
-            if (ImGui::SliderFloat("Respuesta de Bordes", &edgeResp, -1.0f, 1.0f, "%.2f"))
+            if (ImGui::SliderFloat("Respuesta de Bordes", &edgeResp, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
                 config->BabaNeuralEdgeResponse = edgeResp;
-            HelpTip("Negativo: suaviza bordes dentados; Positivo: realza bordes.");
+            HelpTip("Bajo 0 suaviza bordes dentados; sobre 0 realza bordes; 0 aplica respuesta uniforme.");
 
-            const char* linearModes[] = { "Auto (Float+HDR)", "Forzar Lineal", "Forzar Perceptual" };
+            const char* linearModes[] = { "AutoFast (Float+HDR)", "Forzar Lineal (Fast)", "Forzar Perceptual" };
             int linearMode = std::clamp(config->BabaNeuralLinearMode.value_or_default(), 0, 2);
             if (ImGui::Combo("Espacio Lineal / HDR", &linearMode, linearModes, IM_ARRAYSIZE(linearModes)))
                 config->BabaNeuralLinearMode = linearMode;
-            HelpTip("Auto detecta texturas FLOAT pre-tonemap y HDR10 PQ sin levantar negros.");
+            HelpTip("AutoFast omite conversiones gamma redundantes en texturas FLOAT/HDR10 y limita brillos vecinos a 4x.");
 
-            const char* views[] = { "Normal", "Sharpening map", "Residual map" };
+            const char* views[] = { "Normal", "Sharpening map", "Network map" };
             int view = std::clamp(config->BabaNeuralDebugView.value_or_default(), 0, 2);
             if (ImGui::Combo("Vista Debug", &view, views, IM_ARRAYSIZE(views)))
                 config->BabaNeuralDebugView = view;
+            HelpTip("Normal: imagen final; Sharpening map: delta aplicado (gris = 0); Network map: respuesta de la red.");
         }
         else
         {
@@ -99,7 +124,8 @@ inline void RenderParameters(::Config* config, bool isHdr)
                 config->OptiSharpenModel = model;
 
             float hdrLimiter = std::clamp(config->OptiSharpenHdrLimiter.value_or_default(), 0.0f, 2.0f);
-            if (ImGui::SliderFloat("Limitador Anti-Halos HDR (hm16)", &hdrLimiter, 0.0f, 2.0f, "%.2f"))
+            if (ImGui::SliderFloat("Limitador Anti-Halos HDR (hm16)", &hdrLimiter, 0.0f, 2.0f, "%.2f",
+                                   ImGuiSliderFlags_AlwaysClamp))
                 config->OptiSharpenHdrLimiter = hdrLimiter;
             HelpTip("Controla la respuesta sobre luces brillantes HDR para evitar halos/contornos oscuros.");
 
@@ -109,11 +135,20 @@ inline void RenderParameters(::Config* config, bool isHdr)
                 config->OptiSharpenDebugView = view;
         }
 
-        if (bool clampOut = config->DAClampOutput.value_or(isHdr); ImGui::Checkbox("Clamp Output [0..1]", &clampOut))
-            config->DAClampOutput = clampOut;
+        (void) isHdr;
+        if (bool clampOut = config->DAClampOutput.value_or(kNeuralClampDefault);
+            ImGui::Checkbox("Clamp Output [0..1]", &clampOut))
+        {
+            if (clampOut == kNeuralClampDefault)
+                config->DAClampOutput.reset();
+            else
+                config->DAClampOutput = clampOut;
+        }
+        HelpTip("Off por defecto: preserva valores > 1.0 en HDR y buffers SDR lineales pre-tonemap sin coste extra.");
 
         if (ImGui::Button("Resetear valores Neural"))
         {
+            config->DAClampOutput.reset();
             if (shader == SharpenShader::BabaNeural)
             {
                 config->BabaNeuralModel.reset();

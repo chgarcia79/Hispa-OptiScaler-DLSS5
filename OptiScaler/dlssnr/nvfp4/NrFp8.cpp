@@ -100,7 +100,7 @@ Weights& LoadWeights(State& s, Device& d, ID3D12Device* device, unsigned n) {
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&w.buffer)), "FP8 weight buffer");
+        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&w.buffer)), "FP8 weight buffer");
         ComPtr<ID3D12Resource> upload;
         heap.Type = D3D12_HEAP_TYPE_UPLOAD;
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -111,7 +111,7 @@ Weights& LoadWeights(State& s, Device& d, ID3D12Device* device, unsigned n) {
         memcpy(mapped, blob.data(), blob.size());
         memcpy(static_cast<unsigned char*>(mapped) + w.blendAt, &kBlendWeight, 2);
         upload->Unmap(0, nullptr);
-        NrWeightUpload::Copy(device, w.buffer.Get(), upload.Get(), bytes);
+        NrWeightUpload::Copy(device, w.buffer.Get(), upload.Get(), bytes, D3D12_RESOURCE_STATE_COMMON);
         w.ready = true;
         Report(s, "set " + std::to_string(n) + " loaded (" + std::to_string(blob.size() >> 20) + " MB)");
         return w;
@@ -359,6 +359,23 @@ void ReleaseDevice(ID3D12Device* device) {
     s.devices.erase(device);
     for (auto i = s.functions.begin(); i != s.functions.end();) i = i->second.device == device ? s.functions.erase(i) : std::next(i);
     std::erase_if(s.lists, [device](const auto& entry) { return entry.second.device == device; });
+}
+
+void ReleaseUnusedWeights(ID3D12Device* device, unsigned keepSet) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    const auto found = s.devices.find(device);
+    if (found == s.devices.end()) return;
+    for (unsigned k = 0; k < kMaxSets; ++k) {
+        if (k == keepSet) continue;
+        bool inUse = false;
+        for (const auto& [cmd, ls] : s.lists)
+            if (ls.device == device && ls.set == k) { inUse = true; break; }
+        if (!inUse && found->second.sets[k].ready) {
+            found->second.sets[k].buffer.Reset();
+            found->second.sets[k].ready = false;
+        }
+    }
 }
 
 std::string Status(bool counters) {

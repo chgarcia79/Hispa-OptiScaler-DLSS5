@@ -58,6 +58,18 @@ cbuffer Params : register(b0)
     float gDepthFar;
     uint  gDepthWidth;
     uint  gDepthHeight;
+    uint  gExtFlags;          // bit 0: 3-Zone Foveation fade, bit 1: Region Tone & Structure, bit 2: Cropped model UV
+    float gFovOuterLeft;
+    float gFovOuterTop;
+    float gFovOuterRight;
+    float gFovOuterBottom;
+    float gFovEdgeFade;
+    float gFovCenterLeft;
+    float gFovCenterTop;
+    float gFovCenterRight;
+    float gFovCenterBottom;
+    float gCompressedEdgeDamp;
+    float gContourScaleNorm;
 };
 
 // Bringing an impossible colour back into a possible one.
@@ -677,31 +689,29 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     {
         uint srcW, srcH;
         gSource.GetDimensions(srcW, srcH);
+        const bool fovCrop = (gExtFlags & 4u) != 0;
 
-        // Nothing to do when the sizes already agree.
-        if (srcW == gWidth && srcH == gHeight)
+        // Nothing to do when the sizes already agree and no foveation subrect crop is active.
+        if (!fovCrop && srcW == gWidth && srcH == gHeight)
         {
             gTarget[id.xy] = gSource.Load(int3(id.xy, 0));
             return;
         }
 
-        // An exact area average rather than a bilinear tap.
-        //
-        // A bilinear sample of a shrinking image reads four texels and ignores the rest, so most of
-        // the picture never reaches the model and what does is weighted by where the sample landed
-        // rather than by how much of the pixel it covers. That is aliasing on the way in: the model
-        // is shown a picture with detail that was never there and misses detail that was, and its
-        // answer changes with sub-pixel motion for no reason in the scene.
-        //
-        // This integrates the source over the exact footprint of the destination pixel, which is the
-        // correct box resample and costs a handful of loads at these ratios.
-        //
-        // hhkbble's, from the multi-pass PR against this fork.
-        const float x0 = ((float) id.x * (float) srcW) / (float) gWidth;
-        const float x1 = ((float) (id.x + 1) * (float) srcW) / (float) gWidth;
-        const float y0 = ((float) id.y * (float) srcH) / (float) gHeight;
-        const float y1 = ((float) (id.y + 1) * (float) srcH) / (float) gHeight;
-        const float area = (x1 - x0) * (y1 - y0);
+        const float u0 = fovCrop ? saturate(gFovOuterLeft) : 0.0;
+        const float u1 = fovCrop ? max(saturate(gFovOuterRight), u0 + 1e-4) : 1.0;
+        const float v0 = fovCrop ? saturate(gFovOuterTop) : 0.0;
+        const float v1 = fovCrop ? max(saturate(gFovOuterBottom), v0 + 1e-4) : 1.0;
+        const float baseX = u0 * (float) srcW;
+        const float baseY = v0 * (float) srcH;
+        const float spanW = max((u1 - u0) * (float) srcW, 1.0);
+        const float spanH = max((v1 - v0) * (float) srcH, 1.0);
+
+        const float x0 = baseX + ((float) id.x * spanW) / (float) gWidth;
+        const float x1 = baseX + ((float) (id.x + 1) * spanW) / (float) gWidth;
+        const float y0 = baseY + ((float) id.y * spanH) / (float) gHeight;
+        const float y1 = baseY + ((float) (id.y + 1) * spanH) / (float) gHeight;
+        const float area = max((x1 - x0) * (y1 - y0), 1e-6);
 
         const int i0 = (int) floor(x0);
         const int i1 = (int) ceil(x1) - 1;
@@ -726,8 +736,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             }
         }
 
-        const int acx = clamp((int) floor(((float) id.x + 0.5) * (float) srcW / (float) gWidth), 0, (int) srcW - 1);
-        const int acy = clamp((int) floor(((float) id.y + 0.5) * (float) srcH / (float) gHeight), 0, (int) srcH - 1);
+        const int acx = clamp((int) floor(baseX + (((float) id.x + 0.5) * spanW) / (float) gWidth), 0, (int) srcW - 1);
+        const int acy = clamp((int) floor(baseY + (((float) id.y + 0.5) * spanH) / (float) gHeight), 0, (int) srcH - 1);
 
         gTarget[id.xy] = float4(acc / area, gSource.Load(int3(acx, acy, 0)).a);
         return;
@@ -821,8 +831,36 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
     // Sampled rather than loaded: when the model ran at a reduced resolution these are smaller than the
     // frame, and its edit is enlarged here while the frame underneath stays untouched.
-    float4 proxySample = gSource.SampleLevel(gLinear, cmpUv, 0);
-    float4 modelSample = gModel.SampleLevel(gLinear, cmpUv, 0);
+    const bool fovFadeActive = (gExtFlags & 1u) != 0;
+    const bool regionToneActive = (gExtFlags & 2u) != 0;
+    const bool fovCroppedModel = (gExtFlags & 4u) != 0;
+
+    float2 sampleUv = cmpUv;
+    float fovWeight = 1.0;
+    float contourMask = 0.0;
+    if (fovFadeActive)
+    {
+        const float2 outerMin = float2(gFovOuterLeft, gFovOuterTop);
+        const float2 outerMax = float2(gFovOuterRight, gFovOuterBottom);
+        const float2 outerSpan = max(outerMax - outerMin, float2(1e-4, 1e-4));
+        if (fovCroppedModel)
+            sampleUv = saturate((cmpUv - outerMin) / outerSpan);
+
+        const float fade = max(gFovEdgeFade, 0.0);
+        const float wxL = (outerMin.x > 0.001) ? (fade > 1e-4 ? smoothstep(0.0, fade, cmpUv.x - outerMin.x) : (cmpUv.x >= outerMin.x ? 1.0 : 0.0)) : 1.0;
+        const float wxR = (outerMax.x < 0.999) ? (fade > 1e-4 ? smoothstep(0.0, fade, outerMax.x - cmpUv.x) : (cmpUv.x <= outerMax.x ? 1.0 : 0.0)) : 1.0;
+        const float wyT = (outerMin.y > 0.001) ? (fade > 1e-4 ? smoothstep(0.0, fade, cmpUv.y - outerMin.y) : (cmpUv.y >= outerMin.y ? 1.0 : 0.0)) : 1.0;
+        const float wyB = (outerMax.y < 0.999) ? (fade > 1e-4 ? smoothstep(0.0, fade, outerMax.y - cmpUv.y) : (cmpUv.y <= outerMax.y ? 1.0 : 0.0)) : 1.0;
+        fovWeight = saturate(wxL * wxR * wyT * wyB);
+
+        const float2 ctrMin = float2(gFovCenterLeft, gFovCenterTop);
+        const float2 ctrMax = float2(gFovCenterRight, gFovCenterBottom);
+        const float2 dCenter = max(max(ctrMin - cmpUv, cmpUv - ctrMax), float2(0.0, 0.0));
+        contourMask = saturate(max(dCenter.x, dCenter.y) / max(fade, 0.02));
+    }
+
+    float4 proxySample = gSource.SampleLevel(gLinear, sampleUv, 0);
+    float4 modelSample = gModel.SampleLevel(gLinear, sampleUv, 0);
 
     // Nothing was encoded on the way in, so nothing is decoded here either.
     float3 proxy = gPassthrough != 0 ? proxySample.rgb : SrgbToLinear(proxySample.rgb);
@@ -924,7 +962,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     // is what lets this default to on: the shipped configuration cannot be changed by it at all.
     uint proxyW, proxyH;
     gSource.GetDimensions(proxyW, proxyH);
-    const bool modelRanSmall = proxyW != gWidth || proxyH != gHeight;
+    const bool modelRanSmall = fovCroppedModel || proxyW != gWidth || proxyH != gHeight;
 
     if (gTransfer == 1 && modelRanSmall)
     {
@@ -972,7 +1010,24 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     // bounded where the sum landed, so a warm subject could arrive green. Here both ends of every
     // blend are well-formed pictures, so everything between them is one too.
     const float depthWeight = ComputeDepthFadeWeight(cmpUv);
-    const float effectiveStrength = gTransferStrength * depthWeight;
+    float regionDetailScale = 1.0;
+    float regionColourScale = 1.0;
+    if (regionToneActive)
+    {
+        const float3 origLab = ToOkLab(max(original, 0.0));
+        const float warmSkin = saturate((origLab.y - 0.008) * 35.0) * saturate((origLab.z - 0.012) * 30.0) *
+                               saturate(1.0 - abs(origLab.x - 0.62) * 2.2) *
+                               (origLab.z >= origLab.y * 0.55 ? 1.0 : 0.25);
+        const float sDet = gSkinDetail > 0.0 ? gSkinDetail : 1.0;
+        const float eDet = gEnvironmentDetail > 0.0 ? gEnvironmentDetail : 1.0;
+        const float sCol = gSkinColour > 0.0 ? gSkinColour : 1.0;
+        const float eCol = gEnvironmentColour > 0.0 ? gEnvironmentColour : 1.0;
+        regionDetailScale = lerp(eDet, sDet, warmSkin);
+        regionColourScale = lerp(eCol, sCol, warmSkin);
+    }
+    const float borderDamp = 1.0 - contourMask * saturate(gCompressedEdgeDamp) * 0.25;
+    const float effectiveStrength = gTransferStrength * depthWeight * regionDetailScale * borderDamp * fovWeight;
+    const float effectiveColourStrength = max(0.0, gColourStrength * regionColourScale);
 
     float modelLuma = dot(model, kLuma);
     float3 result = original;
@@ -1038,12 +1093,12 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
         upgraded *= boundedRatio / max(lumaRatio, 1e-6);
 
-        result = lerp(original * boundedRatio, upgraded, min(gColourStrength, 1.0));
+        result = lerp(original * boundedRatio, upgraded, min(effectiveColourStrength, 1.0));
 
-        if (gColourStrength > 1.0)
+        if (effectiveColourStrength > 1.0)
         {
-            float satBoost = gDepthFadeEnabled != 0 ? (1.0 + (gColourStrength - 1.0) * saturate(depthWeight))
-                                                    : gColourStrength;
+            float satBoost = gDepthFadeEnabled != 0 ? (1.0 + (effectiveColourStrength - 1.0) * saturate(depthWeight * fovWeight))
+                                                    : (1.0 + (effectiveColourStrength - 1.0) * saturate(fovWeight));
             result = ClampAp1(FromOkLab(float3(1.0, satBoost, satBoost) * ToOkLab(max(result, 0.0))));
         }
 
@@ -1061,6 +1116,11 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             float3 replaceResult = gPassthrough != 0 ? modelDirect : HybridDecode(modelDirect);
             result = gDepthFadeEnabled != 0 ? lerp(original, replaceResult, saturate(depthWeight)) : replaceResult;
         }
+    }
+
+    if (fovFadeActive && fovWeight < 0.9999)
+    {
+        result = fovWeight <= 1e-5 ? original : lerp(original, result, saturate(fovWeight));
     }
 
     // Back out of the normalised space the composition worked in.

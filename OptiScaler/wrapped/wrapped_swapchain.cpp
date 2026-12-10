@@ -11,6 +11,7 @@
 #include <hooks/FgGpuTimeSource.h>
 
 #include <menu/menu_overlay_dx.h>
+#include <with_dx12/dx11_with_dx12_sc.h>
 
 #include <misc/FrameLimit.h>
 #include <misc/FrameLimitPolicy.h>
@@ -449,6 +450,28 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     return presentResult;
 }
 
+static bool IsAlreadyWrappedSwapchain(IDXGISwapChain* sc)
+{
+    if (sc == nullptr)
+        return false;
+
+    Dx11wDx12SC* dx11wDx12 = nullptr;
+    if (sc->QueryInterface(IID_PPV_ARGS(&dx11wDx12)) == S_OK && dx11wDx12 != nullptr)
+    {
+        dx11wDx12->Release();
+        return true;
+    }
+
+    WrappedIDXGISwapChain4* wrapped = nullptr;
+    if (sc->QueryInterface(IID_PPV_ARGS(&wrapped)) == S_OK && wrapped != nullptr)
+    {
+        wrapped->Release();
+        return true;
+    }
+
+    return false;
+}
+
 WrappedIDXGISwapChain4::WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* pDevice, HWND hWnd, UINT flags,
                                                bool isUWP)
     : _real(real), _device(pDevice), _handle(hWnd), _refcount(1), _uwp(isUWP)
@@ -459,9 +482,20 @@ WrappedIDXGISwapChain4::WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* p
     if (_real != nullptr)
     {
         _real->QueryInterface(IID_PPV_ARGS(&_real1));
+        if (_real1 != nullptr)
+            _real1->Release();
+
         _real->QueryInterface(IID_PPV_ARGS(&_real2));
+        if (_real2 != nullptr)
+            _real2->Release();
+
         _real->QueryInterface(IID_PPV_ARGS(&_real3));
+        if (_real3 != nullptr)
+            _real3->Release();
+
         _real->QueryInterface(IID_PPV_ARGS(&_real4));
+        if (_real4 != nullptr)
+            _real4->Release();
     }
 
     _real->AddRef();
@@ -469,47 +503,30 @@ WrappedIDXGISwapChain4::WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* p
 
     _device2 = _device;
 
+    if (IsAlreadyWrappedSwapchain(_real))
+        LOG_WARN("WrappedIDXGISwapChain4 {} wraps an already-wrapped swapchain {:X} (Dx11wDx12SC/WrappedIDXGISwapChain4); pass-through guard active (#147/#148)",
+                 _id, (UINT64) real);
+
     LOG_INFO("{} created, real: {:X}, real1: {:X}, real3: {:X}, refCount: {}", _id, (UINT64) real, (UINT64) _real1, (UINT64) _real3, refCount);
 }
 
-WrappedIDXGISwapChain4::~WrappedIDXGISwapChain4()
-{
-    if (_real4 != nullptr)
-    {
-        _real4->Release();
-        _real4 = nullptr;
-    }
-    if (_real3 != nullptr)
-    {
-        _real3->Release();
-        _real3 = nullptr;
-    }
-    if (_real2 != nullptr)
-    {
-        _real2->Release();
-        _real2 = nullptr;
-    }
-    if (_real1 != nullptr)
-    {
-        _real1->Release();
-        _real1 = nullptr;
-    }
-}
+WrappedIDXGISwapChain4::~WrappedIDXGISwapChain4() {}
 
 //
 HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::QueryInterface(REFIID riid, void** ppvObject)
 {
+    if (ppvObject == nullptr)
+        return E_POINTER;
+
+    *ppvObject = nullptr;
+
     LOG_TRACE("Caller: {}", Util::WhoIsTheCaller(_ReturnAddress()));
 
-    if (_real != nullptr)
+    if (riid == __uuidof(Dx11wDx12SC))
     {
-        if (_real1 == nullptr) _real->QueryInterface(IID_PPV_ARGS(&_real1));
-        if (_real2 == nullptr) _real->QueryInterface(IID_PPV_ARGS(&_real2));
-        if (_real3 == nullptr) _real->QueryInterface(IID_PPV_ARGS(&_real3));
-        if (_real4 == nullptr) _real->QueryInterface(IID_PPV_ARGS(&_real4));
+        return _real != nullptr ? _real->QueryInterface(riid, ppvObject) : E_NOINTERFACE;
     }
-
-    if (riid == __uuidof(IDXGISwapChain))
+    else if (riid == __uuidof(IDXGISwapChain))
     {
         AddRef();
         *ppvObject = static_cast<IDXGISwapChain*>(this);
@@ -517,24 +534,32 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::QueryInterface(REFIID riid, vo
     }
     else if (riid == __uuidof(IDXGISwapChain1))
     {
+        if (_real1 == nullptr)
+            return E_NOINTERFACE;
         AddRef();
         *ppvObject = static_cast<IDXGISwapChain1*>(this);
         return S_OK;
     }
     else if (riid == __uuidof(IDXGISwapChain2))
     {
+        if (_real2 == nullptr)
+            return E_NOINTERFACE;
         AddRef();
         *ppvObject = static_cast<IDXGISwapChain2*>(this);
         return S_OK;
     }
     else if (riid == __uuidof(IDXGISwapChain3))
     {
+        if (_real3 == nullptr)
+            return E_NOINTERFACE;
         AddRef();
         *ppvObject = static_cast<IDXGISwapChain3*>(this);
         return S_OK;
     }
     else if (riid == __uuidof(IDXGISwapChain4))
     {
+        if (_real4 == nullptr)
+            return E_NOINTERFACE;
         AddRef();
         *ppvObject = static_cast<IDXGISwapChain4*>(this);
         return S_OK;
@@ -587,16 +612,22 @@ ULONG STDMETHODCALLTYPE WrappedIDXGISwapChain4::Release()
         OwnedLockGuard lock(_localMutex, 999);
 #endif
 
-        MenuOverlayDx::CleanupRenderTarget(true, _handle);
+        const bool passthroughWrapped = IsAlreadyWrappedSwapchain(_real);
+
+        if (!passthroughWrapped)
+            MenuOverlayDx::CleanupRenderTarget(true, _handle);
 
         if (State::Instance().currentSwapchain == this)
-            State::Instance().currentSwapchain = nullptr;
+            State::Instance().currentSwapchain = passthroughWrapped ? _real : nullptr;
+
+        if (State::Instance().currentWrappedSwapchain == this)
+            State::Instance().currentWrappedSwapchain = nullptr;
 
         if (State::Instance().currentRealSwapchain == this)
             State::Instance().currentRealSwapchain = nullptr;
 
         auto fg = State::Instance().currentFG;
-        if (fg != nullptr && fg->Mutex.getOwner() != 1 && fg->SwapchainContext() != nullptr)
+        if (!passthroughWrapped && fg != nullptr && fg->Mutex.getOwner() != 1 && fg->SwapchainContext() != nullptr)
         {
             fg->Deactivate();
             fg->ReleaseSwapchain(_handle);
@@ -667,6 +698,10 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
     if (_real == nullptr)
         return DXGI_ERROR_DEVICE_REMOVED;
 
+    // Prevent double-present/overlay/FG execution if an inner Dx11wDx12SC or WrappedIDXGISwapChain4 was double-wrapped (#147/#148).
+    if (IsAlreadyWrappedSwapchain(_real))
+        return _real->Present(SyncInterval, Flags);
+
 #ifdef USE_LOCAL_MUTEX
     OwnedLockGuard lock(_localMutex, 4);
 #endif
@@ -698,6 +733,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetBuffer(UINT Buffer, REFIID 
 
 HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget)
 {
+    if (IsAlreadyWrappedSwapchain(_real))
+        return _real->SetFullscreenState(Fullscreen, pTarget);
+
     LOG_DEBUG("Fullscreen: {}, pTarget: {:X}, Caller: {}", Fullscreen, (size_t) pTarget,
               Util::WhoIsTheCaller(_ReturnAddress()));
 
@@ -760,6 +798,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetDesc(DXGI_SWAP_CHAIN_DESC* 
 HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount, UINT Width, UINT Height,
                                                                 DXGI_FORMAT NewFormat, UINT SwapChainFlags)
 {
+    if (IsAlreadyWrappedSwapchain(_real))
+        return _real->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
+
     LOG_DEBUG("");
 
 #ifdef USE_LOCAL_MUTEX
@@ -1023,6 +1064,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
     if (_real1 == nullptr)
         return DXGI_ERROR_DEVICE_REMOVED;
 
+    if (IsAlreadyWrappedSwapchain(_real))
+        return _real1->Present1(SyncInterval, Flags, pPresentParameters);
+
 #ifdef USE_LOCAL_MUTEX
     OwnedLockGuard lock(_localMutex, 5);
 #endif
@@ -1201,6 +1245,10 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
                                                                  const UINT* pCreationNodeMask,
                                                                  IUnknown* const* ppPresentQueue)
 {
+    if (IsAlreadyWrappedSwapchain(_real) && _real3 != nullptr)
+        return _real3->ResizeBuffers1(BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask,
+                                      ppPresentQueue);
+
     LOG_DEBUG("");
 
 #ifdef USE_LOCAL_MUTEX

@@ -11,7 +11,15 @@
 #include <imgui/imgui_impl_dx12.h>
 #include <imgui/imgui_impl_win32.h>
 
+#include <algorithm>
+#include <cstring>
+#include <iterator>
+#include <mutex>
+
 // menu
+// Serializes ImGui/overlay rendering and render-target cleanup across Present threads (#71)
+static std::recursive_mutex g_menuDxMutex;
+static thread_local bool t_inMenuDxPresent = false;
 static int const NUM_BACK_BUFFERS = DXGI_MAX_SWAP_CHAIN_BUFFERS;
 static int const SRV_HEAP_SIZE = 64;
 static bool _dx11Device = false;
@@ -19,6 +27,7 @@ static bool _dx12Device = false;
 
 // for dx11
 static ID3D11Device* g_pd3dDevice = nullptr;
+static ID3D11Device* g_pd3dBackendDevice = nullptr;
 static ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
 static ID3D11RenderTargetView* g_pd3dRenderTarget = nullptr;
 
@@ -32,6 +41,13 @@ static ID3D12GraphicsCommandList* g_pd3dCommandList = nullptr;
 static ID3D12CommandAllocator* g_commandAllocators[NUM_BACK_BUFFERS] = {};
 static ID3D12Resource* g_mainRenderTargetResource[NUM_BACK_BUFFERS] = {};
 static D3D12_CPU_DESCRIPTOR_HANDLE g_mainRenderTargetDescriptor[NUM_BACK_BUFFERS] = {};
+
+// Tracks GPU completion of menu command lists so an allocator is never reset while still executing
+static ID3D12Fence* g_menuFence = nullptr;
+static HANDLE g_menuFenceEvent = nullptr;
+static UINT64 g_menuFenceValue = 0;
+static UINT64 g_allocatorFenceValues[NUM_BACK_BUFFERS] = {};
+static UINT g_menuSlot = 0;
 
 // current command queue for dx12 swapchain
 static IUnknown* currentSCCommandQueue = nullptr;
@@ -72,9 +88,42 @@ static int GetCorrectDXGIFormat(int eCurrentFormat)
     {
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
     }
 
     return eCurrentFormat;
+}
+
+template <typename T> static void SafeDeferredRelease(T*& ptr)
+{
+    if (ptr != nullptr)
+    {
+        T* raw = ptr;
+        ptr = nullptr;
+        Util::RetireDelayedDestroy([raw]() { raw->Release(); });
+    }
+}
+
+static void WaitForMenuFence(UINT64 value)
+{
+    if (g_menuFence == nullptr || g_menuFenceEvent == nullptr)
+        return;
+
+    // A timed out wait leaves a signal on the event, completion is checked again
+    for (int i = 0; i < 2 && g_menuFence->GetCompletedValue() < value; i++)
+    {
+        if (g_menuFence->SetEventOnCompletion(value, g_menuFenceEvent) != S_OK)
+            break;
+
+        WaitForSingleObject(g_menuFenceEvent, 500);
+    }
+}
+
+static bool IsRendererBackend(const char* name)
+{
+    auto backend = ImGui::GetCurrentContext() != nullptr ? ImGui::GetIO().BackendRendererName : nullptr;
+    return backend != nullptr && std::strcmp(backend, name) == 0;
 }
 
 static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapChain)
@@ -129,6 +178,9 @@ static void CleanupRenderTargetDx12(bool clearQueue)
     if (!_isInited || !_dx12Device || State::Instance().isShuttingDown)
         return;
 
+    // Menu's last command lists can still be running
+    WaitForMenuFence(*std::max_element(std::begin(g_allocatorFenceValues), std::end(g_allocatorFenceValues)));
+
     LOG_TRACE("clearQueue: {}", clearQueue);
 
     for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
@@ -140,28 +192,37 @@ static void CleanupRenderTargetDx12(bool clearQueue)
     if (clearQueue)
     {
         if (MenuOverlayBase::IsInited() && g_pd3dDeviceParam != nullptr && g_pd3dSrvDescHeap != nullptr &&
-            ImGui::GetIO().BackendRendererUserData)
+            IsRendererBackend("imgui_impl_dx12"))
         {
-            // std::this_thread::sleep_for(std::chrono::milliseconds(500));
             ImGui_ImplDX12_Shutdown(false);
         }
 
-        SAFE_RELEASE(g_pd3dRtvDescHeap);
-        SAFE_RELEASE(g_pd3dSrvDescHeap);
+        SafeDeferredRelease(g_pd3dRtvDescHeap);
+        SafeDeferredRelease(g_pd3dSrvDescHeap);
 
         for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
         {
-            SAFE_RELEASE(g_commandAllocators[i]);
+            SafeDeferredRelease(g_commandAllocators[i]);
         }
 
-        SAFE_RELEASE(g_pd3dCommandList);
+        SafeDeferredRelease(g_pd3dCommandList);
+        SAFE_RELEASE(g_menuFence);
+
+        if (g_menuFenceEvent != nullptr)
+        {
+            HANDLE event = g_menuFenceEvent;
+            g_menuFenceEvent = nullptr;
+            Util::RetireDelayedDestroy([event]() { CloseHandle(event); });
+        }
+
+        g_menuFenceValue = 0;
+        std::memset(g_allocatorFenceValues, 0, sizeof(g_allocatorFenceValues));
+        g_menuSlot = 0;
 
         if (g_pd3dCommandQueue != nullptr)
             g_pd3dCommandQueue = nullptr;
 
         g_pd3dSrvDescHeapAlloc.Destroy();
-
-        // SAFE_RELEASE(g_pd3dDeviceParam);
 
         _dx12Device = false;
         _isInited = false;
@@ -235,6 +296,10 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
 
+    // The game can recreate its device on the same window
+    if (IsRendererBackend("imgui_impl_dx11") && g_pd3dBackendDevice != g_pd3dDevice)
+        ImGui_ImplDX11_Shutdown(false);
+
     if (io.BackendRendererUserData == nullptr)
     {
         if (pSwapChain->GetDevice(IID_PPV_ARGS(&g_pd3dDevice)) == S_OK)
@@ -242,7 +307,8 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
             g_pd3dDevice->Release();
             g_pd3dDevice->GetImmediateContext(&g_pd3dDeviceContext);
             g_pd3dDeviceContext->Release();
-            ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+            if (ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext))
+                g_pd3dBackendDevice = g_pd3dDevice;
         }
     }
 
@@ -260,8 +326,27 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
             {
                 ImGui::Render();
 
+                ID3D11RenderTargetView* gameRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+                ID3D11DepthStencilView* gameDsv = nullptr;
+                g_pd3dDeviceContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameRtvs, &gameDsv);
+
                 g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pd3dRenderTarget, NULL);
                 ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+                UINT gameRtvCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+                while (gameRtvCount > 1 && gameRtvs[gameRtvCount - 1] == nullptr)
+                    gameRtvCount--;
+
+                g_pd3dDeviceContext->OMSetRenderTargets(gameRtvCount, gameRtvs, gameDsv);
+
+                for (auto rtv : gameRtvs)
+                {
+                    if (rtv != nullptr)
+                        rtv->Release();
+                }
+
+                if (gameDsv != nullptr)
+                    gameDsv->Release();
             }
         }
     }
@@ -404,6 +489,22 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             return;
         }
 
+        result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_menuFence));
+        g_menuFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        if (result != S_OK || g_menuFenceEvent == nullptr)
+        {
+            LOG_ERROR("CreateFence: {0:X}, event: {1:X}", (unsigned long) result, (size_t) g_menuFenceEvent);
+            MenuOverlayBase::HideMenu();
+            CleanupRenderTargetDx12(true);
+            pSwapChain->Release();
+            return;
+        }
+
+        g_menuFence->SetName(L"MenuFence");
+        g_menuFenceValue = 0;
+        std::memset(g_allocatorFenceValues, 0, sizeof(g_allocatorFenceValues));
+        g_menuSlot = 0;
+
         DXGI_SWAP_CHAIN_DESC scDesc;
         pSwapChain->GetDesc(&scDesc);
 
@@ -411,7 +512,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
         initInfo.Device = device;
         initInfo.CommandQueue = (ID3D12CommandQueue*) currentSCCommandQueue;
         initInfo.NumFramesInFlight = NUM_BACK_BUFFERS;
-        initInfo.RTVFormat = scDesc.BufferDesc.Format;
+        initInfo.RTVFormat = static_cast<DXGI_FORMAT>(GetCorrectDXGIFormat(scDesc.BufferDesc.Format));
         initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
         initInfo.SrvDescriptorHeap = g_pd3dSrvDescHeap;
         initInfo.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle,
@@ -442,20 +543,42 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
         {
             _showRenderImGuiDebugOnce = true;
 
+            UINT backBufferIdx = pSwapChain->GetCurrentBackBufferIndex();
+            if (backBufferIdx >= NUM_BACK_BUFFERS || g_mainRenderTargetResource[backBufferIdx] == nullptr)
+            {
+                pSwapChain->Release();
+                return;
+            }
+
             ImGui_ImplDX12_NewFrame();
 
             if (MenuOverlayBase::RenderMenu())
             {
                 ImGui::Render();
 
-                UINT backBufferIdx = pSwapChain->GetCurrentBackBufferIndex();
-                if (backBufferIdx >= NUM_BACK_BUFFERS || g_mainRenderTargetResource[backBufferIdx] == nullptr ||
-                    g_commandAllocators[backBufferIdx] == nullptr)
+                if (g_commandAllocators[g_menuSlot] == nullptr)
                 {
                     pSwapChain->Release();
                     return;
                 }
-                ID3D12CommandAllocator* commandAllocator = g_commandAllocators[backBufferIdx];
+                ID3D12CommandAllocator* commandAllocator = g_commandAllocators[g_menuSlot];
+
+                // Previous command list recorded with this allocator might still be executing
+                const UINT64 waitValue = g_allocatorFenceValues[g_menuSlot];
+                if (g_menuFence != nullptr && g_menuFence->GetCompletedValue() < waitValue)
+                {
+                    DWORD waitResult = WAIT_FAILED;
+
+                    if (g_menuFenceEvent != nullptr && g_menuFence->SetEventOnCompletion(waitValue, g_menuFenceEvent) == S_OK)
+                        waitResult = WaitForSingleObject(g_menuFenceEvent, 2000);
+
+                    if (waitResult != WAIT_OBJECT_0)
+                    {
+                        LOG_ERROR("Menu fence wait failed: {:X}", waitResult);
+                        pSwapChain->Release();
+                        return;
+                    }
+                }
 
                 auto result = commandAllocator->Reset();
                 if (result != S_OK)
@@ -503,6 +626,19 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
 
                 ID3D12CommandList* ppCommandLists[] = { g_pd3dCommandList };
                 ((ID3D12CommandQueue*) currentSCCommandQueue)->ExecuteCommandLists(1, ppCommandLists);
+
+                if (g_menuFence != nullptr)
+                {
+                    result = ((ID3D12CommandQueue*) currentSCCommandQueue)->Signal(g_menuFence, ++g_menuFenceValue);
+
+                    if (result == S_OK)
+                        g_allocatorFenceValues[g_menuSlot] = g_menuFenceValue;
+                    else
+                        LOG_ERROR("Menu fence Signal: {:X}", (unsigned long) result);
+                }
+
+                // The submitted list still uses this allocator, never reset it on the next draw
+                g_menuSlot = (g_menuSlot + 1) % NUM_BACK_BUFFERS;
             }
         }
         else
@@ -532,6 +668,8 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
         fg->Deactivate();
     }
 
+    std::lock_guard<std::recursive_mutex> lock(g_menuDxMutex);
+
     if (_dx11Device)
         CleanupRenderTargetDx11(false);
     else
@@ -542,6 +680,22 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP)
 {
     State::Instance().presentCount.fetch_add(1, std::memory_order_relaxed);
+
+    // ImGui and the DX11/DX12 overlay state are not reentrant or thread-safe (#71). Skip menu rendering on
+    // nested/concurrent Presents (or while cleanup holds the lock) so the real Present still runs without blocking.
+    if (t_inMenuDxPresent)
+        return;
+
+    std::unique_lock<std::recursive_mutex> menuLock(g_menuDxMutex, std::try_to_lock);
+    if (!menuLock.owns_lock())
+        return;
+
+    t_inMenuDxPresent = true;
+    struct PresentScope
+    {
+        ~PresentScope() { t_inMenuDxPresent = false; }
+    } presentScope;
+
     if (Config::Instance()->OverlayLockPrimaryWindow.value_or_default())
     {
         static HWND s_ownerHwnd = nullptr;
@@ -581,8 +735,9 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (!_dx12Device)
             LOG_DEBUG("D3D12CommandQueue captured");
 
-        if (!CheckForRealObject(__FUNCTION__, pDevice, &currentSCCommandQueue))
-            currentSCCommandQueue = pDevice;
+        // pDevice isn't always the queue interface (seen on Optimus), only the queried pointer is
+        if (!CheckForRealObject(__FUNCTION__, cq, &currentSCCommandQueue))
+            currentSCCommandQueue = cq;
 
         if (((ID3D12CommandQueue*) currentSCCommandQueue)->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
         {
@@ -599,7 +754,17 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         LOG_DEBUG("Handle changed {:X} -> {:X}", (size_t) MenuOverlayBase::Handle(), (size_t) hWnd);
 
         if (MenuOverlayBase::IsInited())
+        {
+            if (IsRendererBackend("imgui_impl_dx11"))
+                ImGui_ImplDX11_Shutdown(false);
+
+            auto wasInited = _isInited;
+            CleanupRenderTargetDx12(true);
+            _isInited = wasInited;
+            CleanupRenderTargetDx11(false);
+
             MenuOverlayBase::Shutdown();
+        }
 
         MenuOverlayBase::Init(hWnd, isUWP);
 
@@ -622,7 +787,10 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         else if (_dx12Device && (g_pd3dDeviceParam != nullptr || device12 != nullptr))
         {
             if (g_pd3dDeviceParam != nullptr && device12 == nullptr)
+            {
                 device12 = g_pd3dDeviceParam;
+                device12->AddRef();
+            }
 
             CleanupRenderTargetDx12(true);
 

@@ -113,13 +113,24 @@ void DLSSFeatureDx12::Shutdown(ID3D12Device* InDevice)
 {
     if (_dlssInitedDx12)
     {
-        if (NVNGXProxy::D3D12_Shutdown() != nullptr)
-            NVNGXProxy::D3D12_Shutdown()();
-        else if (NVNGXProxy::D3D12_Shutdown1() != nullptr)
-            NVNGXProxy::D3D12_Shutdown1()(InDevice);
+        if (NVNGXProxy::IsDx12Inited() && !State::Instance().isShuttingDown)
+        {
+            if (NVNGXProxy::D3D12_Shutdown() != nullptr)
+            {
+                NVNGXProxy::D3D12_Shutdown()();
+                NVNGXProxy::SetDx12Inited(false);
+            }
+            else if (NVNGXProxy::D3D12_Shutdown1() != nullptr)
+            {
+                NgxDriverShutdown::Call(NVNGXProxy::D3D12_Shutdown1(), InDevice);
+                NVNGXProxy::SetDx12Inited(false);
+            }
+        }
+        _dlssInitedDx12 = false;
     }
 
-    DLSSFeature::Shutdown();
+    if (!State::Instance().isShuttingDown)
+        DLSSFeature::Shutdown();
 }
 
 DLSSFeatureDx12::DLSSFeatureDx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters)

@@ -384,6 +384,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void)
     shutdown = true;
     State::Instance().nvngxDx12Inited = false;
 
+    ID3D12Device* deviceToStop = D3D12Device;
     D3D12Device = nullptr;
 
     State::Instance().currentFeature = nullptr;
@@ -392,7 +393,6 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void)
     // Disabled for now to check if it cause any issues
     // UnhookAll();
     g_retiredFeatures.Collect(0, 0.0, true);
-    DLSSFeatureDx12::Shutdown(D3D12Device);
 
     if (!State::Instance().isShuttingDown)
     {
@@ -402,11 +402,23 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void)
 
     // Added `&& !State::Instance().isShuttingDown` hack for crash on exit
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx12Inited() &&
-        NVNGXProxy::D3D12_Shutdown() != nullptr && !State::Instance().isShuttingDown)
+        !State::Instance().isShuttingDown)
     {
-        auto result = NVNGXProxy::D3D12_Shutdown()();
-        NVNGXProxy::SetDx12Inited(false);
+        if (NVNGXProxy::D3D12_Shutdown() != nullptr)
+        {
+            auto result = NVNGXProxy::D3D12_Shutdown()();
+            (void) result;
+            NVNGXProxy::SetDx12Inited(false);
+        }
+        else if (NVNGXProxy::D3D12_Shutdown1() != nullptr)
+        {
+            auto result = NgxDriverShutdown::Call(NVNGXProxy::D3D12_Shutdown1(), deviceToStop);
+            (void) result;
+            NVNGXProxy::SetDx12Inited(false);
+        }
     }
+
+    DLSSFeatureDx12::Shutdown(deviceToStop);
 
     // Unhooking and cleaning stuff causing issues during shutdown.
     // Disabled for now to check if it cause any issues
@@ -449,7 +461,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device* InDevice)
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx12Inited() &&
         NVNGXProxy::D3D12_Shutdown1() != nullptr && !State::Instance().isShuttingDown)
     {
-        auto result = NVNGXProxy::D3D12_Shutdown1()(InDevice);
+        auto result = NgxDriverShutdown::Call(NVNGXProxy::D3D12_Shutdown1(), InDevice ? InDevice : D3D12Device);
+        (void) result;
         NVNGXProxy::SetDx12Inited(false);
     }
 

@@ -8,7 +8,7 @@ name: Build Hispa-OptiScaler-DLSS5
 on:
   workflow_dispatch:
   push:
-    branches: [ "main", "dlss-neural-rendering", "master", "v1.0.4-dev1", "v1.0.4-dev2", "v1.0.4-dev3", "v1.0.4-dev4", "v1.0.4-dev5", "v1.0.4-dev6", "v1.0.4-dev7", "v1.0.4-dev8", "v1.0.4-dev9", "v1.0.4-dev10", "v1.0.4-dev11", "v1.0.4-dev12", "v1.0.4-dev13", "v1.0.4-dev14", "v1.0.4-dev15", "v1.0.4-dev16" ]
+    branches: [ "main", "dlss-neural-rendering", "master", "v1.0.4-dev1", "v1.0.4-dev2", "v1.0.4-dev3", "v1.0.4-dev4", "v1.0.4-dev5", "v1.0.4-dev6", "v1.0.4-dev7", "v1.0.4-dev8", "v1.0.4-dev9", "v1.0.4-dev10", "v1.0.4-dev11", "v1.0.4-dev12", "v1.0.4-dev13", "v1.0.4-dev14", "v1.0.4-dev15", "v1.0.4-dev16", "v1.0.4-dev17", "v1.0.4-dev17-dlss5" ]
     
 env:
   # Path to the solution file relative to the root of the project.
@@ -135,10 +135,40 @@ jobs:
     - name: Add MSBuild to PATH
       uses: microsoft/setup-msbuild@v2
 
-    - name: Compile Custom HLSL Shaders (DXIL)
+    - name: Compile Custom HLSL Shaders (DXBC / DXIL / SPIR-V)
       working-directory: ${{ env.GITHUB_WORKSPACE }}
       shell: powershell
       run: |
+        $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        if (-not $fxc) { Write-Error "fxc.exe not found in Windows SDK"; exit 1 }
+        $coreHlsl = ".\OptiScaler\shaders\dlssnr\precompile\dlssnr.hlsl"
+        $coreHdr  = ".\OptiScaler\shaders\dlssnr\precompile\DlssNr_Shader.h"
+        $coreCso  = ".\OptiScaler\shaders\dlssnr\precompile\DlssNr_Shader.cso"
+        & $fxc /nologo /T cs_5_0 /E CSMain /O3 /Fo $coreCso /Fh $coreHdr /Vn DlssNr_cso $coreHlsl
+        if ($LASTEXITCODE -ne 0) { Write-Error "fxc.exe failed compiling $coreHlsl"; exit 1 }
+        Write-Output "Compiled $coreHlsl -> $coreHdr"
+
+        if ($env:VULKAN_SDK -and (Test-Path (Join-Path $env:VULKAN_SDK "Bin\dxc.exe"))) {
+            $vkDxc = Join-Path $env:VULKAN_SDK "Bin\dxc.exe"
+            $vkSpv = ".\OptiScaler\shaders\dlssnr\precompile\DlssNr_Shader_Vk.spv"
+            $vkHdr = ".\OptiScaler\shaders\dlssnr\precompile\DlssNr_Shader_Vk.h"
+            & $vkDxc -spirv -T cs_6_0 -E CSMain -DVK_MODE -O3 -Fo $vkSpv $coreHlsl
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $vkSpv)) {
+                $vkBytes = [IO.File]::ReadAllBytes((Resolve-Path $vkSpv))
+                $vkSb = New-Object Text.StringBuilder
+                [void]$vkSb.AppendLine("#pragma once")
+                [void]$vkSb.AppendLine("inline static const unsigned char dlssnr_spv[] = {")
+                for ($i = 0; $i -lt $vkBytes.Length; $i += 16) {
+                    $end = [Math]::Min($i + 15, $vkBytes.Length - 1)
+                    $line = ($vkBytes[$i..$end] | ForEach-Object { "0x{0:x2}" -f $_ }) -join ", "
+                    [void]$vkSb.AppendLine("    $line,")
+                }
+                [void]$vkSb.AppendLine("};")
+                [IO.File]::WriteAllText((Resolve-Path $vkHdr), $vkSb.ToString(), (New-Object Text.UTF8Encoding($false)))
+                Write-Output "Compiled SPIR-V $coreHlsl -> $vkHdr ($($vkBytes.Length) bytes)"
+            }
+        }
+
         $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
         if (-not $dxc) { Write-Error "dxc.exe not found in Windows SDK"; exit 1 }
         $hlsl = ".\OptiScaler\shaders\dlssnr\precompile\dlssnr_image_adjust.hlsl"

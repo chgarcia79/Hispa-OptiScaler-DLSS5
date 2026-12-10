@@ -23,8 +23,67 @@ template <typename HelpFn> inline void RenderWeightsCompareSection(::Config* con
         ImGui::Spacing();
 
         static std::vector<std::string> cachedSets = Weights::ListAvailableSets();
+        static std::vector<WeightsRules::PresetBOptionState> cachedPresetB = Weights::InspectPresetBCatalog();
         if (ImGui::SmallButton("Refrescar carpetas nr_weights"))
+        {
             cachedSets = Weights::ListAvailableSets();
+            cachedPresetB = Weights::InspectPresetBCatalog();
+        }
+
+        const std::string normB = WeightsRules::NormalizePresetBSelection(
+            config->DlssNrPresetBWeightsSet.value_or(config->DlssNrWeightsSetB.value_or_default()));
+        int curPresetBIdx = 0;
+        bool curPresetBInstalled = true;
+        for (size_t i = 0; i < cachedPresetB.size(); ++i)
+        {
+            if (cachedPresetB[i].id == normB)
+            {
+                curPresetBIdx = static_cast<int>(i);
+                curPresetBInstalled = cachedPresetB[i].installed;
+                break;
+            }
+        }
+        const char* previewB = !cachedPresetB.empty() ? cachedPresetB[static_cast<size_t>(curPresetBIdx)].label.c_str()
+                                                      : "Default NVIDIA";
+        if (ImGui::BeginCombo("Preset B Weights", previewB))
+        {
+            for (size_t i = 0; i < cachedPresetB.size(); ++i)
+            {
+                const auto& opt = cachedPresetB[i];
+                const bool isSel = (static_cast<int>(i) == curPresetBIdx);
+                ImGui::BeginDisabled(!opt.installed);
+                if (ImGui::Selectable(opt.label.c_str(), isSel) && opt.installed)
+                {
+                    if (opt.id.empty())
+                    {
+                        config->DlssNrPresetBWeightsSet = std::string("auto");
+                        config->DlssNrWeightsSetB.reset();
+                    }
+                    else
+                    {
+                        config->DlssNrPresetBWeightsSet = opt.id;
+                        config->DlssNrWeightsSetB = opt.id;
+                    }
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                {
+                    ImGui::BeginTooltip();
+                    ImGui::TextUnformatted(opt.description.c_str());
+                    if (!opt.installed && !opt.disabledReason.empty())
+                        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "%s", opt.disabledReason.c_str());
+                    ImGui::EndTooltip();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        helpMarker("Pesos opcionales de Preset B (Model B): Default NVIDIA, RealPhoto-R7-EMA500 (sombras naturales) o StrongB-FF7R-1250.");
+
+        std::string pbStatus;
+        const auto pbOutcome = Weights::Outcome(false, normB);
+        const float pbProgress =
+            WeightsRules::PresetBLoadProgress(normB.empty(), curPresetBInstalled, static_cast<int>(pbOutcome), pbStatus);
+        ImGui::ProgressBar(pbProgress, ImVec2(-1.0f, 0.0f), pbStatus.c_str());
 
         auto renderWeightCombo = [&](const char* label, CustomOptional<std::string>* opt)
         {
@@ -50,8 +109,6 @@ template <typename HelpFn> inline void RenderWeightsCompareSection(::Config* con
 
         renderWeightCombo("Carpeta Pesos - Modelo A (Original)", &config->DlssNrWeightsSetA);
         helpMarker("Subcarpeta de OptiScaler/nr_weights para WEIGHTS_HT / WEIGHTS_PL.");
-        renderWeightCombo("Carpeta Pesos - Modelo B (Optimized)", &config->DlssNrWeightsSetB);
-        helpMarker("Subcarpeta de OptiScaler/nr_weights para WEIGHTS_CC_SMALL_FP8.");
 
         if (Weights::g_needsNewForwarder.load())
         {
@@ -87,13 +144,14 @@ template <typename HelpFn> inline void RenderWeightsCompareSection(::Config* con
                     config->DlssNrCompareSplit = 0.75f;
             }
 
-            static constexpr uint32_t kOtherMap[] = { 0u, 25u, 27u, 26u, 28u, 4u, 21u, 22u };
+            static constexpr uint32_t kOtherMap[] = { 0u, 25u, 27u, 26u, 28u, 29u, 4u, 21u, 22u };
             static const char* kOtherNames[] = {
                 "Imagen Original (Sin NR)",
                 "INT8 Original",
                 "INT8 Original - Alternate training",
                 "INT8 2xPass-in-one",
                 "INT8 2xPass-in-one - Alternate training",
+                "INT8 Optimized (Preset B)",
                 "NVFP4 Original",
                 "NVFP4 2xPass-in-one",
                 "NVFP4 3xPass-in-one"

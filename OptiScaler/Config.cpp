@@ -242,6 +242,22 @@ bool Config::Reload(std::filesystem::path iniPath)
             FGXeFGForceBorderless.set_from_config(readBool("XeFG", "ForceBorderless"));
             XeFGDepthResample.set_from_config(readBool("XeFG", "DepthResample"));
             XeFGPaceWithFpsCap.set_from_config(readBool("XeFG", "PaceWithFpsCap"));
+
+            auto xeMfgDyn = readBool("XeMFG", "DynamicMFG");
+            if (!xeMfgDyn.has_value())
+                xeMfgDyn = readBool("XeFG", "DynamicMFG");
+            XeMfgDynamic.set_from_config(xeMfgDyn);
+
+            auto xeMfgTarget = readInt("XeMFG", "DynamicTargetFps");
+            if (!xeMfgTarget.has_value())
+                xeMfgTarget = readInt("XeFG", "DynamicTargetFps");
+            if (xeMfgTarget.has_value())
+                XeMfgDynamicTargetFps.set_from_config(std::clamp(xeMfgTarget.value(), 0, 360));
+
+            auto xeMfgForceUi = readBool("XeMFG", "ForceUIRecomposition");
+            if (!xeMfgForceUi.has_value())
+                xeMfgForceUi = readBool("XeFG", "ForceUIRecomposition");
+            XeMfgForceUiRecomposition.set_from_config(xeMfgForceUi);
         }
 
         {
@@ -379,6 +395,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrWeightsSet.set_from_config(readString("DlssNr", "WeightsSet"));
             DlssNrWeightsSetA.set_from_config(readString("DlssNr", "WeightsSetA"));
             DlssNrWeightsSetB.set_from_config(readString("DlssNr", "WeightsSetB"));
+            DlssNrPresetBWeightsSet.set_from_config(readString("DlssNr", "PresetBWeightsSet"));
+            DlssNrReserveAtStart.set_from_config(readBool("DlssNr", "ReserveAtStart"));
+            DlssNrReadSkinFromModel.set_from_config(readBool("DlssNr", "ReadSkinFromModel"));
             if (!DlssNrWeightsSetA.has_value() && !DlssNrWeightsSetB.has_value() && DlssNrWeightsSet.has_value())
             {
                 const auto& oldSet = DlssNrWeightsSet.value();
@@ -387,6 +406,17 @@ bool Config::Reload(std::filesystem::path iniPath)
                     DlssNrWeightsSetA = oldSet;
                     DlssNrWeightsSetB = oldSet;
                 }
+            }
+            if (!DlssNrPresetBWeightsSet.has_value() && DlssNrWeightsSetB.has_value() &&
+                !DlssNrWeightsSetB.value().empty())
+            {
+                DlssNrPresetBWeightsSet = DlssNrWeightsSetB.value();
+            }
+            else if (DlssNrPresetBWeightsSet.has_value() && !DlssNrWeightsSetB.has_value())
+            {
+                const auto& pb = DlssNrPresetBWeightsSet.value();
+                if (!pb.empty() && pb != "auto" && pb != "AUTO" && pb != "default" && pb != "Default")
+                    DlssNrWeightsSetB = pb;
             }
             DlssNrCalibratorEnabled.set_from_config(readBool("DlssNr", "CalibratorEnabled"));
             DlssNrCalibratorSkinOpt.set_from_config(readBool("DlssNr", "CalibratorSkinOpt"));
@@ -455,7 +485,23 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrPass9Style.set_from_config(readUInt("DlssNr", "Pass9Style"));
             DlssNrPass10Preset.set_from_config(readUInt("DlssNr", "Pass10Preset"));
             DlssNrPass10Style.set_from_config(readUInt("DlssNr", "Pass10Style"));
+            DlssNrPass2Reapply.set_from_config(readBool("DlssNr", "Pass2Reapply"));
+            DlssNrPass3Reapply.set_from_config(readBool("DlssNr", "Pass3Reapply"));
             DlssNrReapplyGain.set_from_config(readFloat("DlssNr", "ReapplyGain"));
+            DlssNrFoveation3Zone.set_from_config(readBool("DlssNr", "Foveation3Zone"));
+            if (auto fp = readInt("DlssNr", "FoveationPreset"); fp.has_value())
+                DlssNrFoveationPreset.set_from_config(std::clamp(fp.value(), 0, 3));
+            DlssNrFoveationAutoAspect.set_from_config(readBool("DlssNr", "FoveationAutoAspect"));
+            DlssNrFoveationCenterX.set_from_config(readFloat("DlssNr", "FoveationCenterX"));
+            DlssNrFoveationCenterY.set_from_config(readFloat("DlssNr", "FoveationCenterY"));
+            DlssNrFoveationContourX.set_from_config(readFloat("DlssNr", "FoveationContourX"));
+            DlssNrFoveationContourY.set_from_config(readFloat("DlssNr", "FoveationContourY"));
+            DlssNrFoveationContourScale.set_from_config(readFloat("DlssNr", "FoveationContourScale"));
+            DlssNrFoveationEdgeFade.set_from_config(readFloat("DlssNr", "FoveationEdgeFade"));
+            DlssNrFoveationOffsetX.set_from_config(readFloat("DlssNr", "FoveationOffsetX"));
+            DlssNrFoveationOffsetY.set_from_config(readFloat("DlssNr", "FoveationOffsetY"));
+            if (auto fsz = readInt("DlssNr", "FoveationShowZones"); fsz.has_value())
+                DlssNrFoveationShowZones.set_from_config(std::clamp(fsz.value(), 0, 2));
             DlssNrSpatialCompression.set_from_config(readBool("DlssNr", "SpatialCompression"));
             DlssNrSpatialCenterX.set_from_config(readFloat("DlssNr", "SpatialCenterX"));
             DlssNrSpatialCenterY.set_from_config(readFloat("DlssNr", "SpatialCenterY"));
@@ -498,6 +544,14 @@ bool Config::Reload(std::filesystem::path iniPath)
                 p.spatialShiftX.set_from_config(readFloat("DlssNr", std::format("Pass{}SpatialShiftX", n)));
                 p.spatialShiftY.set_from_config(readFloat("DlssNr", std::format("Pass{}SpatialShiftY", n)));
             }
+            if (DlssNrPass2Reapply.has_value())
+                DlssNrPassOverrides[0].reapply = DlssNrPass2Reapply.value();
+            else if (DlssNrPassOverrides[0].reapply.has_value())
+                DlssNrPass2Reapply = DlssNrPassOverrides[0].reapply.value();
+            if (DlssNrPass3Reapply.has_value())
+                DlssNrPassOverrides[1].reapply = DlssNrPass3Reapply.value();
+            else if (DlssNrPassOverrides[1].reapply.has_value())
+                DlssNrPass3Reapply = DlssNrPassOverrides[1].reapply.value();
             DlssNrMatchGuides.set_from_config(readBool("DlssNr", "MatchGuides"));
             DlssNrRenderMotionScale.set_from_config(readBool("DlssNr", "RenderMotionScale"));
             DlssNrQualityProfile.set_from_config(readUInt("DlssNr", "QualityProfile"));
@@ -1327,6 +1381,12 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->XeFGDepthResample.value_for_config()).c_str());
         ini.SetValue("XeFG", "PaceWithFpsCap",
                      GetBoolValue(Instance()->XeFGPaceWithFpsCap.value_for_config()).c_str());
+        ini.SetValue("XeMFG", "DynamicMFG",
+                     GetBoolValue(Instance()->XeMfgDynamic.value_for_config()).c_str());
+        ini.SetValue("XeMFG", "DynamicTargetFps",
+                     GetIntValue(Instance()->XeMfgDynamicTargetFps.value_for_config()).c_str());
+        ini.SetValue("XeMFG", "ForceUIRecomposition",
+                     GetBoolValue(Instance()->XeMfgForceUiRecomposition.value_for_config()).c_str());
     }
 
     {
@@ -1550,6 +1610,9 @@ bool Config::SaveIni()
     ini.SetValue("DlssNr", "WeightsSet", Instance()->DlssNrWeightsSet.value_for_config_or("").c_str());
     ini.SetValue("DlssNr", "WeightsSetA", Instance()->DlssNrWeightsSetA.value_for_config_or("").c_str());
     ini.SetValue("DlssNr", "WeightsSetB", Instance()->DlssNrWeightsSetB.value_for_config_or("").c_str());
+    ini.SetValue("DlssNr", "PresetBWeightsSet", Instance()->DlssNrPresetBWeightsSet.value_for_config_or("auto").c_str());
+    ini.SetValue("DlssNr", "ReserveAtStart", GetBoolValue(Instance()->DlssNrReserveAtStart.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "ReadSkinFromModel", GetBoolValue(Instance()->DlssNrReadSkinFromModel.value_for_config()).c_str());
     ini.SetValue("DlssNr", "CalibratorEnabled", GetBoolValue(Instance()->DlssNrCalibratorEnabled.value_for_config()).c_str());
     ini.SetValue("DlssNr", "CalibratorSkinOpt", GetBoolValue(Instance()->DlssNrCalibratorSkinOpt.value_for_config()).c_str());
     ini.SetValue("DlssNr", "AutoFreeVram", GetBoolValue(Instance()->DlssNrAutoFreeVram.value_for_config()).c_str());
@@ -1625,6 +1688,26 @@ bool Config::SaveIni()
     ini.SetValue("DlssNr", "NrSaturation", GetFloatValue(Instance()->DlssNrImageSaturation.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SpatialShowCenter", GetBoolValue(Instance()->DlssNrSpatialShowCenter.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SpatialShowWork", GetBoolValue(Instance()->DlssNrSpatialShowWork.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "Foveation3Zone", GetBoolValue(Instance()->DlssNrFoveation3Zone.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationPreset", GetIntValue(Instance()->DlssNrFoveationPreset.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationAutoAspect", GetBoolValue(Instance()->DlssNrFoveationAutoAspect.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationCenterX", GetFloatValue(Instance()->DlssNrFoveationCenterX.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationCenterY", GetFloatValue(Instance()->DlssNrFoveationCenterY.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationContourX", GetFloatValue(Instance()->DlssNrFoveationContourX.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationContourY", GetFloatValue(Instance()->DlssNrFoveationContourY.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationContourScale", GetFloatValue(Instance()->DlssNrFoveationContourScale.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationEdgeFade", GetFloatValue(Instance()->DlssNrFoveationEdgeFade.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationOffsetX", GetFloatValue(Instance()->DlssNrFoveationOffsetX.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationOffsetY", GetFloatValue(Instance()->DlssNrFoveationOffsetY.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationShowZones", GetIntValue(Instance()->DlssNrFoveationShowZones.value_for_config()).c_str());
+    if (Instance()->DlssNrPass2Reapply.has_value())
+        Instance()->DlssNrPassOverrides[0].reapply = Instance()->DlssNrPass2Reapply.value();
+    else if (Instance()->DlssNrPassOverrides[0].reapply.has_value())
+        Instance()->DlssNrPass2Reapply = Instance()->DlssNrPassOverrides[0].reapply.value();
+    if (Instance()->DlssNrPass3Reapply.has_value())
+        Instance()->DlssNrPassOverrides[1].reapply = Instance()->DlssNrPass3Reapply.value();
+    else if (Instance()->DlssNrPassOverrides[1].reapply.has_value())
+        Instance()->DlssNrPass3Reapply = Instance()->DlssNrPassOverrides[1].reapply.value();
     for (unsigned int i = 0; i < std::size(Instance()->DlssNrPassOverrides); ++i)
     {
         auto& p = Instance()->DlssNrPassOverrides[i];
@@ -1649,6 +1732,8 @@ bool Config::SaveIni()
         ini.SetValue("DlssNr", std::format("Pass{}SpatialShiftX", n).c_str(), GetFloatValue(p.spatialShiftX.value_for_config()).c_str());
         ini.SetValue("DlssNr", std::format("Pass{}SpatialShiftY", n).c_str(), GetFloatValue(p.spatialShiftY.value_for_config()).c_str());
     }
+    ini.SetValue("DlssNr", "Pass2Reapply", GetBoolValue(Instance()->DlssNrPass2Reapply.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "Pass3Reapply", GetBoolValue(Instance()->DlssNrPass3Reapply.value_for_config()).c_str());
     ini.SetValue("DlssNr", "MatchGuides", GetBoolValue(Instance()->DlssNrMatchGuides.value_for_config()).c_str());
     ini.SetValue("DlssNr", "RenderMotionScale", GetBoolValue(Instance()->DlssNrRenderMotionScale.value_for_config()).c_str());
     ini.SetValue("DlssNr", "QualityProfile", GetIntValue(Instance()->DlssNrQualityProfile.value_for_config()).c_str());
@@ -2191,6 +2276,9 @@ bool Config::SaveXeFG()
     ini.SetValue("XeFG", "JitteredMV", GetBoolValue(Instance()->FGXeFGJitteredMV.value_for_config()).c_str());
     ini.SetValue("XeFG", "HighResMV", GetBoolValue(Instance()->FGXeFGHighResMV.value_for_config()).c_str());
     ini.SetValue("XeFG", "DepthResample", GetBoolValue(Instance()->XeFGDepthResample.value_for_config()).c_str());
+    ini.SetValue("XeMFG", "DynamicMFG", GetBoolValue(Instance()->XeMfgDynamic.value_for_config()).c_str());
+    ini.SetValue("XeMFG", "DynamicTargetFps", GetIntValue(Instance()->XeMfgDynamicTargetFps.value_for_config()).c_str());
+    ini.SetValue("XeMFG", "ForceUIRecomposition", GetBoolValue(Instance()->XeMfgForceUiRecomposition.value_for_config()).c_str());
 
     auto pathWStr = absoluteFileName.wstring();
     LOG_INFO("Trying to save ini to: {0}", wstring_to_string(pathWStr));
