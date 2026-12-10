@@ -12,10 +12,12 @@
 #include "DlssNr_MenuDepthFadeSection.h"
 #include "DlssNr_MenuStabilitySection.h"
 #include "DlssNr_MenuNvfp4Section.h"
+#include "DlssNr_MenuFoveation3ZoneSection.h"
 #include "DlssNr_MenuWeightsCompareSection.h"
 #include "DlssNr_MenuPresetsCalibrateSection.h"
 #include "DlssNr_MenuPassShortcutsSection.h"
 #include "DlssNr_MenuDiagnosticsSection.h"
+#include "DlssNr_ModelParameters.h"
 #include "DlssNr_SteadyValue.h"
 
 #include <imgui/imgui.h>
@@ -25,6 +27,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 namespace DlssNr
 {
@@ -152,6 +161,13 @@ void RenderMenu(Config* config, float menuResScale)
         HelpMarker("Aplica la edicion del modelo neuronal sobre la imagen.\n"
                    "Desactivado muestra la imagen limpia del escalador sin pausar el modelo,\n"
                    "ideal para usarlo junto a Congelar fotograma.");
+
+        bool reserveAtStart = config->DlssNrReserveAtStart.value_or_default();
+        if (ImGui::Checkbox("Reserve NR Network at Startup", &reserveAtStart))
+            config->DlssNrReserveAtStart = reserveAtStart;
+        HelpMarker("Cuando esta desactivado (defecto recomendado), espera a que la resolucion de render/trabajo\n"
+                   "del escalador se estabilice antes de alojar la red neuronal en VRAM, evitando construirla\n"
+                   "primero a tamano pantalla y reconstruirla despues a tamano render.");
 
         // Either backend. The two keep separate state, and on a native Vulkan game the D3D12 side
         // is never touched -- so asking only that one reports "waiting for the upscaler" over a pass
@@ -447,6 +463,24 @@ void RenderMenu(Config* config, float menuResScale)
             config->DlssNrAutoMask = autoMask;
 
         HelpMarker("Lets the model find skin itself rather than treating the frame uniformly.");
+
+        const unsigned int curPass1Preset = (unsigned int) config->DlssNrPreset.value_or_default();
+        const bool pass1External = DlssNr::Nvfp4::UsesNativeHost(curPass1Preset) ||
+                                   State::Instance().dlssNrPass1UsesExternalEngine.load(std::memory_order_relaxed);
+        const bool canReadSkin = DlssNr::SupportsReadSkinFromModel(!vulkan, pass1External);
+        bool readSkin = config->DlssNrReadSkinFromModel.value_or_default();
+        ImGui::BeginDisabled(!canReadSkin && !readSkin);
+        if (ImGui::Checkbox("Read skin from the model", &readSkin))
+            config->DlssNrReadSkinFromModel = readSkin;
+        ImGui::EndDisabled();
+        HelpMarker("Lee la mascara interna de piel generada por la red neuronal de NVIDIA (DLSS 5 DX12)\n"
+                   "en lugar de usar una heuristica de color externa.");
+        const bool startedReadSkin = State::Instance().dlssNrReadSkinObserved.load(std::memory_order_relaxed)
+                                         ? State::Instance().dlssNrStartedWithReadSkinFromModel.load(std::memory_order_relaxed)
+                                         : readSkin;
+        const char* skinNotice = DlssNr::ReadSkinFromModelNotice(readSkin, startedReadSkin, !vulkan, pass1External);
+        if (skinNotice != nullptr && skinNotice[0] != '\0')
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "  %s", skinNotice);
 
         bool matchGuides = config->DlssNrMatchGuides.value_or_default();
         if (ImGui::Checkbox("Ajustar guias Depth/Motion a escala interna (MatchGuides DX12)", &matchGuides))
@@ -1292,10 +1326,27 @@ void RenderMenu(Config* config, float menuResScale)
 
         // Estabilidad DX12, guiado de bordes (ResidualEdgeGuiding) y convivencia nativa (UnlockGameNR,
         // KeepModelOnFormatFlip, IsolateMainFeature, GpuSafeRetire).
+        const auto& stRef = State::Instance();
+        uint32_t fovOutW = stRef.dlssNrActiveOutputWidth.load(std::memory_order_relaxed);
+        uint32_t fovOutH = stRef.dlssNrActiveOutputHeight.load(std::memory_order_relaxed);
+        if ((fovOutW == 0 || fovOutH == 0) && stRef.currentFeature != nullptr)
+        {
+            fovOutW = stRef.currentFeature->DisplayWidth();
+            fovOutH = stRef.currentFeature->DisplayHeight();
+        }
+        if (fovOutW == 0 || fovOutH == 0)
+        {
+            fovOutW = stRef.screenWidth > 1.0f ? static_cast<uint32_t>(stRef.screenWidth) : 1920u;
+            fovOutH = stRef.screenHeight > 1.0f ? static_cast<uint32_t>(stRef.screenHeight) : 1080u;
+        }
+        const bool fovBeforeSR =
+            config->DlssNrPreSR.value_or_default() || stRef.dlssNrRunBeforeSR.load(std::memory_order_relaxed);
+
+        RenderFoveation3ZoneSection(config, fovOutW, fovOutH, fovBeforeSR, true);
         RenderDev9StabilitySection(config, HelpMarker);
         RenderDev10DepthFadeSection(config, HelpMarker);
         RenderWeightsCompareSection(config, HelpMarker);
-    RenderPresetsCalibrateSection(config, HelpMarker);
+        RenderPresetsCalibrateSection(config, HelpMarker);
         RenderPassShortcutsSection(config, HelpMarker);
         RenderDiagnosticsSection(config, HelpMarker);
 

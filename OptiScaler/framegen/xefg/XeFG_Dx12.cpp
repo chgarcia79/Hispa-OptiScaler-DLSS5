@@ -3,6 +3,7 @@
 #include "XeMfgLoader.h"
 #include "XeFGPacing.h"
 #include "XeFGPacingPolicy.h"
+#include <Util.h>
 #include <hooks/FpsLimitSync.h>
 #include <hudfix/Hudfix_Dx12.h>
 #include <menu/menu_overlay_dx.h>
@@ -812,14 +813,17 @@ bool XeFG_Dx12::Dispatch()
 
     auto& state = State::Instance();
 
-    if (XeFGProxy::SetUiCompositionState() != nullptr &&
-        Config::Instance()->FGXeFGUIComposition.value_or_default() != _uiComposition && IsUsingHudless(fIndex))
+    const bool hasHudlessNow = IsUsingHudless(fIndex);
+    const bool desiredUiComp = (Config::Instance()->FGXeFGUIComposition.value_or_default() ||
+                                _forceUiRecompApplied.load(std::memory_order_relaxed)) &&
+                               hasHudlessNow;
+    if (XeFGProxy::SetUiCompositionState() != nullptr && desiredUiComp != _uiComposition)
     {
         // To prevent XeLL issues
-        LOG_DEBUG("UI Composition state changed {}, skipping rendering for 10 frames", _uiComposition);
+        LOG_DEBUG("UI Composition state changed {}, skipping rendering for 10 frames", desiredUiComp);
         state.WAR_xefgRequestFGToggle = true;
 
-        _uiComposition = Config::Instance()->FGXeFGUIComposition.value_or_default();
+        _uiComposition = desiredUiComp;
 
         auto uiState =
             _uiComposition ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
@@ -838,7 +842,7 @@ bool XeFG_Dx12::Dispatch()
     {
         int effectiveMax = static_cast<int>(XeMfgLoader::EffectiveMax(_maxInterpolationCount));
         if (XeMfgLoader::AnyEnabledForSession())
-            effectiveMax = std::max(effectiveMax, 5);
+            effectiveMax = (std::max)(effectiveMax, 5);
         _maxInterpolationCount = effectiveMax;
 
         if (Config::Instance()->FGXeFGInterpolationCount.value_or_default() > effectiveMax)
@@ -855,7 +859,13 @@ bool XeFG_Dx12::Dispatch()
             if (!XeMfgLoader::AnyEnabledForSession())
                 state.WAR_xefgRequestFGToggle = true;
             else
-                XeMfgLoader::SetMaxGeneratedFrames(targetCount);
+            {
+                const uint32_t ceiling = _dynMfgEnabled.load(std::memory_order_relaxed)
+                                             ? (std::max)(targetCount,
+                                                          static_cast<uint32_t>((std::max)(1, _effectiveCeilingFrames.load())))
+                                             : targetCount;
+                XeMfgLoader::SetMaxGeneratedFrames(ceiling);
+            }
 
 #ifndef DONT_USE_XMX
             ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
@@ -1128,6 +1138,7 @@ XeFG_Dx12::~XeFG_Dx12() { Shutdown(); }
 void XeFG_Dx12::RequestInterpolatedFrameCount(UINT interpolatedFrameCount)
 {
     LOG_INFO("XeFG interpolation count {} requested; applying on the next present", interpolatedFrameCount);
+    _userConfiguredMaxFrames.store(static_cast<int>(interpolatedFrameCount), std::memory_order_release);
     _pendingInterpolationCount.store(static_cast<int>(interpolatedFrameCount), std::memory_order_release);
 }
 
@@ -1137,16 +1148,22 @@ bool XeFG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount)
 
     int effectiveMax = static_cast<int>(XeMfgLoader::EffectiveMax(_maxInterpolationCount));
     if (XeMfgLoader::AnyEnabledForSession())
-        effectiveMax = std::max(effectiveMax, 5);
+        effectiveMax = (std::max)(effectiveMax, 5);
 
     if (effectiveMax > 0 && interpolatedFrameCount > static_cast<UINT>(effectiveMax))
         interpolatedFrameCount = static_cast<UINT>(effectiveMax);
 
-    _maxInterpolationCount = std::max(_maxInterpolationCount, static_cast<int>(interpolatedFrameCount));
+    _maxInterpolationCount = (std::max)(_maxInterpolationCount, static_cast<int>(interpolatedFrameCount));
     Config::Instance()->FGXeFGInterpolationCount.set_volatile_value(interpolatedFrameCount);
 
     if (XeMfgLoader::IsEnabled() && interpolatedFrameCount > 0)
-        XeMfgLoader::SetMaxGeneratedFrames(interpolatedFrameCount);
+    {
+        const unsigned int ceiling = _dynMfgEnabled.load(std::memory_order_relaxed)
+                                         ? (std::max)(interpolatedFrameCount,
+                                                      static_cast<UINT>((std::max)(1, _effectiveCeilingFrames.load())))
+                                         : interpolatedFrameCount;
+        XeMfgLoader::SetMaxGeneratedFrames(ceiling);
+    }
 
     if (_framesToInterpolate != static_cast<int>(interpolatedFrameCount))
     {
@@ -1163,6 +1180,7 @@ bool XeFG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount)
                           (UINT) intResult);
             }
         }
+        FpsLimitSync::NotifyConfigChanged();
     }
 
     return true;
@@ -1185,6 +1203,10 @@ void XeFG_Dx12::EvaluateState(ID3D12Device* device, FG_Constants& fgConstants)
         DestroyFGContext();
         return;
     }
+
+    SyncForceUiRecomposition();
+    _statusFgActive.store(IsActive() && !IsPaused() && Config::Instance()->FGEnabled.value_or_default(),
+                          std::memory_order_relaxed);
 
     _infiniteDepth = static_cast<bool>(fgConstants.flags & FG_Flags::InfiniteDepth);
 
@@ -1405,6 +1427,9 @@ bool XeFG_Dx12::Present()
     const int pendingCount = _pendingInterpolationCount.exchange(-1, std::memory_order_acq_rel);
     if (pendingCount >= 0)
         SetInterpolatedFrameCount(static_cast<UINT>(pendingCount));
+
+    SyncForceUiRecomposition();
+    UpdateDynamicMfg();
 
     auto fIndex = GetIndexWillBeDispatched();
     LOG_DEBUG("fIndex: {}", fIndex);
@@ -1833,4 +1858,252 @@ bool XeFG_Dx12::ReleaseSwapchain(HWND hwnd)
     }
 
     return true;
+}
+
+void XeFG_Dx12::SetDynamicMfgConfig(bool enabled, int targetFps, bool forceUiRecomp)
+{
+    _dynMfgEnabled.store(enabled, std::memory_order_release);
+    _dynMfgTargetFps.store((std::max)(0, targetFps), std::memory_order_release);
+    _forceUiRecompRequested.store(forceUiRecomp, std::memory_order_release);
+}
+
+XeFG_Dx12::DynamicMfgStatus XeFG_Dx12::GetDynamicMfgStatus() const
+{
+    DynamicMfgStatus st;
+    st.dynamicEnabled = _dynMfgEnabled.load(std::memory_order_acquire);
+    st.active = _statusFgActive.load(std::memory_order_relaxed);
+    const int interp = (std::max)(0, _framesToInterpolate);
+    const int ceilInterp = (std::max)(1, _effectiveCeilingFrames.load(std::memory_order_relaxed));
+    st.interpolatedFrames = st.active ? interp : 0;
+    st.maxInterpolatedFrames = ceilInterp;
+    st.activeMultiplier = st.active ? (1 + (std::max)(1, interp)) : 1;
+    st.maxMultiplier = 1 + ceilInterp;
+    st.configuredTargetFps = _dynMfgTargetFps.load(std::memory_order_relaxed);
+    st.effectiveTargetFps = _effectiveTargetFps.load(std::memory_order_relaxed);
+    st.smoothedBaseFrameMs = _smoothedBaseFrameMs.load(std::memory_order_relaxed);
+    st.estimatedOutputFps = (st.smoothedBaseFrameMs > 0.1f && st.active)
+                                ? (1000.0f / st.smoothedBaseFrameMs) * static_cast<float>(st.activeMultiplier)
+                                : 0.0f;
+    st.targetFromDisplayHz = _targetFromDisplayHz.load(std::memory_order_relaxed);
+    st.targetFromFpsCap = _targetFromFpsCap.load(std::memory_order_relaxed);
+    st.forceUiRecompEnabled = _forceUiRecompRequested.load(std::memory_order_relaxed);
+    st.forceUiRecompApplied = _forceUiRecompApplied.load(std::memory_order_relaxed);
+    st.forceUiRecompBlockedDx11 = _uiRecompBlockedDx11.load(std::memory_order_relaxed);
+    st.forceUiRecompBlockedHudfixOff = _uiRecompBlockedHudfix.load(std::memory_order_relaxed);
+    st.hudlessCaptured = _statusHudlessCaptured.load(std::memory_order_relaxed);
+    return st;
+}
+
+float XeFG_Dx12::QueryDisplayRefreshHz()
+{
+    const uint64_t now = GetTickCount64();
+    if (_refreshQueryMs != 0 && now - _refreshQueryMs < 5000ULL)
+        return _cachedRefreshHz;
+
+    _refreshQueryMs = now;
+    const HWND targetHwnd = (_hwnd != NULL) ? _hwnd : Util::GetProcessWindow();
+    const int hz = Util::GetActiveRefreshRate(targetHwnd);
+    if (hz > 1)
+        _cachedRefreshHz = static_cast<float>(hz);
+    return _cachedRefreshHz;
+}
+
+void XeFG_Dx12::SyncForceUiRecomposition()
+{
+    auto* config = Config::Instance();
+    if (config == nullptr)
+        return;
+
+    auto& state = State::Instance();
+    const bool isDx11 = (state.api == API::DX11) || (state.swapchainApi == API::DX11) ||
+                        (state.swapchainInteropApi != SwapchainInteropApi::None) || state.nvngxDx11Inited;
+    const bool hudfixDisabled = config->FGDisableHUDFix.value_or_default();
+
+    _uiRecompBlockedDx11.store(isDx11, std::memory_order_relaxed);
+    _uiRecompBlockedHudfix.store(hudfixDisabled, std::memory_order_relaxed);
+    _statusHudlessCaptured.store(IsUsingHudlessAny(), std::memory_order_relaxed);
+
+    const bool wantForce = _forceUiRecompRequested.load(std::memory_order_acquire) && !isDx11 && !hudfixDisabled;
+    const bool wasApplied = _forceUiRecompApplied.load(std::memory_order_relaxed);
+
+    if (wantForce)
+    {
+        config->FGHUDFix.set_volatile_value(true);
+        config->FGHUDFixExtended.set_volatile_value(false);
+        config->FGXeFGUIComposition.set_volatile_value(true);
+        if (!wasApplied)
+        {
+            _forceUiRecompApplied.store(true, std::memory_order_release);
+            state.clearCapturedHudlesses = true;
+            state.fgChanged = true;
+            LOG_INFO("XeMFG ForceUIRecomposition active (HUDFix on, Extended off)");
+        }
+    }
+    else if (wasApplied)
+    {
+        config->FGHUDFix.set_volatile_value(config->FGHUDFix.value_for_config().value_or(false));
+        config->FGXeFGUIComposition.set_volatile_value(config->FGXeFGUIComposition.value_for_config().value_or(false));
+        config->FGHUDFixExtended.set_volatile_value(config->FGHUDFixExtended.value_for_config().value_or(false));
+        _forceUiRecompApplied.store(false, std::memory_order_release);
+        state.clearCapturedHudlesses = true;
+        state.fgChanged = true;
+        LOG_INFO("XeMFG ForceUIRecomposition restored (dx11={}, hudfixDisabled={})", isDx11, hudfixDisabled);
+    }
+}
+
+void XeFG_Dx12::ApplyDynamicFrameCount(int nextFrames, int ceilingFrames)
+{
+    const int safeCeiling = (std::max)(1, ceilingFrames);
+    const int clamped = std::clamp(nextFrames, 1, safeCeiling);
+
+    if (XeMfgLoader::IsEnabled())
+        XeMfgLoader::SetMaxGeneratedFrames(static_cast<unsigned int>((std::max)(safeCeiling, clamped)));
+
+    Config::Instance()->FGXeFGInterpolationCount.set_volatile_value(clamped);
+
+    if (_framesToInterpolate != clamped)
+    {
+        _framesToInterpolate = clamped;
+        if (_swapChainContext != nullptr && XeFGProxy::SetNumInterpolatedFrames() != nullptr)
+        {
+#ifndef DONT_USE_XMX
+            ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+#endif
+            auto intResult = XeFGProxy::SetNumInterpolatedFrames()(_swapChainContext, static_cast<uint32_t>(clamped));
+            if (intResult != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            {
+                LOG_ERROR("XeFG DynamicMFG SetNumInterpolatedFrames error: {} ({})", magic_enum::enum_name(intResult),
+                          (UINT) intResult);
+            }
+        }
+        FpsLimitSync::NotifyConfigChanged();
+    }
+}
+
+void XeFG_Dx12::UpdateDynamicMfg()
+{
+    auto* config = Config::Instance();
+    if (config == nullptr)
+        return;
+
+    const bool fgRunning = IsActive() && !IsPaused() && config->FGEnabled.value_or_default();
+    _statusFgActive.store(fgRunning, std::memory_order_relaxed);
+    _statusHudlessCaptured.store(IsUsingHudlessAny(), std::memory_order_relaxed);
+
+    LARGE_INTEGER nowQpc {}, freqQpc {};
+    QueryPerformanceCounter(&nowQpc);
+    QueryPerformanceFrequency(&freqQpc);
+    double sampleMs = XeFGPacing::RenderTimeMs();
+    if (sampleMs <= 0.5 && _lastPresentQpc > 0 && freqQpc.QuadPart > 0)
+    {
+        const double qpcMs = static_cast<double>(nowQpc.QuadPart - _lastPresentQpc) * 1000.0 /
+                             static_cast<double>(freqQpc.QuadPart);
+        if (qpcMs >= 1.0 && qpcMs <= 250.0)
+            sampleMs = qpcMs;
+    }
+    _lastPresentQpc = nowQpc.QuadPart;
+
+    if (sampleMs >= 0.5 && sampleMs <= 250.0)
+    {
+        const float prev = _smoothedBaseFrameMs.load(std::memory_order_relaxed);
+        const float ema = (prev <= 0.1f) ? static_cast<float>(sampleMs)
+                                         : (prev * 0.85f + static_cast<float>(sampleMs) * 0.15f);
+        _smoothedBaseFrameMs.store(ema, std::memory_order_relaxed);
+    }
+
+    int hwMax = static_cast<int>(XeMfgLoader::EffectiveMax(_maxInterpolationCount));
+    if (XeMfgLoader::AnyEnabledForSession())
+        hwMax = (std::max)(hwMax, 5);
+    hwMax = std::clamp(hwMax, 1, 5);
+
+    int ceiling = _userConfiguredMaxFrames.load(std::memory_order_acquire);
+    if (ceiling <= 0)
+    {
+        ceiling = config->FGXeFGInterpolationCount.value_for_config().value_or(
+            config->FGXeFGInterpolationCount.value_or_default());
+    }
+    ceiling = std::clamp(ceiling, 1, hwMax);
+    _effectiveCeilingFrames.store(ceiling, std::memory_order_relaxed);
+
+    const int cfgTarget = _dynMfgTargetFps.load(std::memory_order_acquire);
+    const float rawLimit = FpsLimitSync::ConfiguredFpsLimit();
+    const float capFps = (rawLimit > 0.0f && FpsLimitSync::UseFgMultiplier()) ? rawLimit : 0.0f;
+    const float hz = QueryDisplayRefreshHz();
+
+    float target = 0.0f;
+    bool fromHz = false, fromCap = false;
+    if (cfgTarget > 0)
+    {
+        target = static_cast<float>(cfgTarget);
+        if (capFps > 0.0f && capFps < target) { target = capFps; fromCap = true; }
+    }
+    else if (capFps > 0.0f && (hz <= 1.0f || capFps < hz))
+    {
+        target = capFps;
+        fromCap = true;
+    }
+    else
+    {
+        target = (hz > 1.0f) ? hz : 60.0f;
+        fromHz = true;
+    }
+    _effectiveTargetFps.store(target, std::memory_order_relaxed);
+    _targetFromDisplayHz.store(fromHz, std::memory_order_relaxed);
+    _targetFromFpsCap.store(fromCap, std::memory_order_relaxed);
+
+    if (!_dynMfgEnabled.load(std::memory_order_acquire))
+    {
+        if (_dynWasEnabled)
+        {
+            _dynWasEnabled = false;
+            _dynLastStepMs = 0;
+            config->FGXeFGInterpolationCount = ceiling;
+            ApplyDynamicFrameCount(ceiling, ceiling);
+        }
+        return;
+    }
+
+    _dynWasEnabled = true;
+    if (!fgRunning || _framesToInterpolate < 1)
+    {
+        _dynLastStepMs = 0;
+        return;
+    }
+
+    if (_framesToInterpolate > ceiling)
+    {
+        _dynLastStepMs = GetTickCount64();
+        ApplyDynamicFrameCount(ceiling, ceiling);
+        return;
+    }
+
+    const uint64_t nowMs = GetTickCount64();
+    if (_dynLastStepMs == 0)
+    {
+        _dynLastStepMs = nowMs;
+        return;
+    }
+    if (nowMs - _dynLastStepMs < 1000ULL)
+        return;
+
+    const float baseMs = _smoothedBaseFrameMs.load(std::memory_order_relaxed);
+    if (baseMs <= 0.1f || target <= 1.0f)
+        return;
+
+    const float baseFps = 1000.0f / baseMs;
+    const int cur = _framesToInterpolate;
+    const float curOutFps = baseFps * static_cast<float>(cur + 1);
+    int next = cur;
+    if (curOutFps < target * 0.95f && cur < ceiling)
+        next = cur + 1;
+    else if (cur > 1 && (baseFps * static_cast<float>(cur)) >= target * 1.05f)
+        next = cur - 1;
+
+    if (next != cur)
+    {
+        _dynLastStepMs = nowMs;
+        LOG_INFO("XeMFG DynamicMFG: {}x -> {}x (base {:.2f} ms, est {:.1f} -> target {:.1f} FPS)", cur + 1, next + 1,
+                 baseMs, curOutFps, target);
+        ApplyDynamicFrameCount(next, ceiling);
+    }
 }

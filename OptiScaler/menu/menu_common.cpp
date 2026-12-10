@@ -6,12 +6,14 @@
 #include <cfloat>
 
 #include <dlssnr/DlssNr.h>
+#include <dlssnr/DlssNr_MenuFoveation3ZoneSection.h>
 #include <dlssnr/DlssNr_OwnNr.h>
 #include <dlssnr/NrNvfp4.h>
 #include "MenuLayout.h"
 #include "Menu_Dev10LivePacingSection.h"
 #include "Menu_NeuralSharpenSection.h"
 #include "Menu_DlssgControlsSection.h"
+#include "Menu_XeMfgDynamicSection.h"
 #include <inputs/XeSS_UE_Dx12.h>
 #include "Menu_GpuPrioritization.h"
 
@@ -51,6 +53,13 @@
 #include <misc/IdentifyGpu.h>
 #include <hooks/Xell_Hooks.h>
 #include <low_latency/input/input_common.h>
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 #define MARK_ALL_BACKENDS_CHANGED()                                                                                    \
     for (auto& singleChangeBackend : State::Instance().changeBackend)                                                  \
@@ -1415,9 +1424,12 @@ void MenuCommon::BeginMenuFrameIfNeeded(RenderMenuContext& ctx)
     // because someone asked for it, is an overlay nobody asked for.
     const bool scanIndicator = config->DlssNrScanMeter.value_or_default() &&
                                DlssNr::ExposureScan::Where() != DlssNr::ExposureScan::Verdict::Off;
+    const bool fovGuideBoxesAlways = config->DlssNrEnabled.value_or_default() &&
+                                     config->DlssNrFoveationShowZones.value_or_default() == 2;
 
     if ((!config->DisableSplash.value_or_default() && now > splashStart && now < splashLimit) ||
         config->ShowFps.value_or_default() || _isVisible || ImGui::notifications.size() > 0 || scanIndicator ||
+        fovGuideBoxesAlways ||
         (config->DlssNrCompare.value_or_default() != 0 && config->DlssNrCompareTags.value_or_default()))
     {
         if (!_isUWP)
@@ -1664,7 +1676,28 @@ void MenuCommon::RenderNrCompareTags()
 void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 {
     if (ctx.newFrame)
+    {
         RenderNrCompareTags();
+        if (!_isVisible && ctx.config->DlssNrEnabled.value_or_default() &&
+            ctx.config->DlssNrFoveationShowZones.value_or_default() == 2)
+        {
+            uint32_t outW = ctx.state.dlssNrActiveOutputWidth.load(std::memory_order_relaxed);
+            uint32_t outH = ctx.state.dlssNrActiveOutputHeight.load(std::memory_order_relaxed);
+            if ((outW == 0 || outH == 0) && ctx.currentFeature != nullptr)
+            {
+                outW = ctx.currentFeature->DisplayWidth();
+                outH = ctx.currentFeature->DisplayHeight();
+            }
+            if (outW == 0 || outH == 0)
+            {
+                outW = ctx.state.screenWidth > 1.0f ? static_cast<uint32_t>(ctx.state.screenWidth) : 1920u;
+                outH = ctx.state.screenHeight > 1.0f ? static_cast<uint32_t>(ctx.state.screenHeight) : 1080u;
+            }
+            const bool beforeSR = ctx.config->DlssNrPreSR.value_or_default() ||
+                                  ctx.state.dlssNrRunBeforeSR.load(std::memory_order_relaxed);
+            DlssNr::DrawZoneGuideBoxesOverlay(ctx.config, outW, outH, beforeSR, false);
+        }
+    }
 
 
     auto& state = ctx.state;
@@ -4095,6 +4128,11 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         // ImGui::Checkbox("Only Generated##2", &state.fgOnlyGenerated);
         // ShowHelpMarker("Display only XeFG generated frames");
 
+        ImGui::Spacing();
+        const bool isDx11Session = (state.api == API::DX11 ||
+                                    state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 ||
+                                    state.currentD3D11Device != nullptr);
+        MenuXeMfgDynamic::RenderXeMfgDynamicSection(config, fgOutput, menuResScale, isDx11Session);
         ImGui::Spacing();
         if (auto ch = ScopedCollapsingHeader("Extended XeFG Settings"); ch.IsHeaderOpen())
         {
@@ -7921,6 +7959,9 @@ bool MenuCommon::RenderMenu()
     RenderMenuContext ctx { State::Instance(), Config::Instance(), ImGui::GetIO() };
     ctx.now = Util::MillisecondsNow();
     ctx.currentFeature = ctx.state.currentFeature;
+
+    if (ctx.state.activeFgOutput == FGOutput::XeFG && ctx.state.currentFG != nullptr)
+        MenuXeMfgDynamic::SyncXeMfgDynamicConfig(ctx.config, ctx.state.currentFG);
 
     // 1) Collect timing and input state before any ImGui drawing.
     UpdateRenderTiming(ctx);

@@ -55,17 +55,41 @@ template <typename HelpFn> inline void RenderPassShortcutsSection(::Config* conf
         RenderSpatialBlock(config, helpMarker);
         ImGui::Spacing();
 
+        bool p2Re = config->DlssNrPass2Reapply.value_or(config->DlssNrPassOverrides[0].reapply.value_or(false));
+        if (ImGui::Checkbox("Pass 2 Re-apply (Reutilizar delta neural, ~4% coste GPU)", &p2Re))
+        {
+            config->DlssNrPass2Reapply = p2Re;
+            config->DlssNrPassOverrides[0].reapply = p2Re;
+            if (p2Re && config->DlssNrPasses.value_or_default() < 2u)
+                config->DlssNrPasses = 2u;
+        }
+        bool p3Re = config->DlssNrPass3Reapply.value_or(config->DlssNrPassOverrides[1].reapply.value_or(false));
+        if (ImGui::Checkbox("Pass 3 Re-apply (Reutilizar delta neural, ~4% coste GPU)", &p3Re))
+        {
+            config->DlssNrPass3Reapply = p3Re;
+            config->DlssNrPassOverrides[1].reapply = p3Re;
+            if (p3Re && config->DlssNrPasses.value_or_default() < 3u)
+                config->DlssNrPasses = 3u;
+        }
+
+        float gain = std::clamp(config->DlssNrReapplyGain.value_or_default(), 0.10f, 1.50f);
+        bool gainEdited = ImGui::SliderFloat("Ganancia Re-apply (ReapplyGain)", &gain, 0.10f, 1.50f, "%.2f");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##reapply_gain"))
+        {
+            gain = 0.81f;
+            gainEdited = true;
+        }
+        if (gainEdited)
+            config->DlssNrReapplyGain = std::clamp(gain, 0.10f, 1.50f);
+        helpMarker("Ganancia de cada pasada Re-apply (0.10..1.50, defecto 0.81): out = saturate(out_m + r*gain*(out_m - in_m)).");
+
         const uint32_t totalPasses = std::clamp(config->DlssNrPasses.value_or_default(), 1u, 10u);
         if (totalPasses < 2)
         {
-            ImGui::TextDisabled("Activa 2 o mas pasadas para configurar Re-apply y PassBorrow.");
+            ImGui::TextDisabled("Activa 2 o mas pasadas (o marca Pass 2/3 Re-apply) para configurar overrides por pasada.");
             return;
         }
-
-        float gain = std::clamp(config->DlssNrReapplyGain.value_or_default(), 0.0f, 2.0f);
-        if (ImGui::SliderFloat("Ganancia Re-apply (ReapplyGain)", &gain, 0.0f, 2.0f, "%.2f"))
-            config->DlssNrReapplyGain = gain;
-        helpMarker("Ganancia de cada pasada Re-apply: out = saturate(out_m + r*gain*(out_m - in_m)).");
 
         char borrowStatus[160] {};
         NrPassBorrow::Status(borrowStatus, sizeof(borrowStatus));
@@ -79,9 +103,17 @@ template <typename HelpFn> inline void RenderPassShortcutsSection(::Config* conf
             if (!ImGui::TreeNode(nodeLabel))
                 continue;
 
-            bool reapply = ov.reapply.value_or(false);
+            bool reapply = (passNum == 2)   ? config->DlssNrPass2Reapply.value_or(ov.reapply.value_or(false))
+                           : (passNum == 3) ? config->DlssNrPass3Reapply.value_or(ov.reapply.value_or(false))
+                                            : ov.reapply.value_or(false);
             if (ImGui::Checkbox("Re-aplicar cambio anterior (Compute Re-apply)", &reapply))
+            {
                 ov.reapply = reapply;
+                if (passNum == 2)
+                    config->DlssNrPass2Reapply = reapply;
+                else if (passNum == 3)
+                    config->DlssNrPass3Reapply = reapply;
+            }
 
             ImGui::BeginDisabled(reapply);
             bool bt = ov.borrowTransformer.value_or(false);
@@ -128,6 +160,9 @@ template <typename HelpFn> inline void RenderPassShortcutsSection(::Config* conf
             float pTone = ov.tone.value_or(0.0f);
             if (ImGui::SliderFloat("Local Tone (Pasada)", &pTone, 0.0f, 2.0f, "%.2f"))
                 ov.tone = pTone;
+            float pSkin = ov.skin.value_or(config->DlssNrSkinStructure.value_or_default());
+            if (ImGui::SliderFloat("Skin Structure (Pasada)", &pSkin, -1.0f, 2.0f, "%.2f"))
+                ov.skin = pSkin;
 
             ImGui::TreePop();
         }

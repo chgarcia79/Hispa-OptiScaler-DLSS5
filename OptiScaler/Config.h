@@ -400,6 +400,9 @@ class Config
     CustomOptional<std::string> DlssNrWeightsSet { std::string() };
     CustomOptional<std::string> DlssNrWeightsSetA { std::string() };
     CustomOptional<std::string> DlssNrWeightsSetB { std::string() };
+    CustomOptional<std::string> DlssNrPresetBWeightsSet { std::string("auto") };
+    CustomOptional<bool> DlssNrReserveAtStart { false };
+    CustomOptional<bool> DlssNrReadSkinFromModel { false };
     CustomOptional<bool> DlssNrCalibratorEnabled { true };
     CustomOptional<bool> DlssNrCalibratorSkinOpt { false };
     CustomOptional<bool> DlssNrAutoFreeVram { true };
@@ -571,7 +574,22 @@ class Config
         CustomOptional<uint32_t, NoDefault> borrowLevel;
     };
     NrPassOverrides DlssNrPassOverrides[29];
+    CustomOptional<bool> DlssNrPass2Reapply { false };
+    CustomOptional<bool> DlssNrPass3Reapply { false };
     CustomOptional<float> DlssNrReapplyGain { 0.81f };
+
+    CustomOptional<bool> DlssNrFoveation3Zone { false };
+    CustomOptional<int> DlssNrFoveationPreset { 0 };
+    CustomOptional<bool> DlssNrFoveationAutoAspect { true };
+    CustomOptional<float> DlssNrFoveationCenterX { 50.0f };
+    CustomOptional<float> DlssNrFoveationCenterY { 50.0f };
+    CustomOptional<float> DlssNrFoveationContourX { 25.0f };
+    CustomOptional<float> DlssNrFoveationContourY { 25.0f };
+    CustomOptional<float> DlssNrFoveationContourScale { 50.0f };
+    CustomOptional<float> DlssNrFoveationEdgeFade { 10.0f };
+    CustomOptional<float> DlssNrFoveationOffsetX { 0.0f };
+    CustomOptional<float> DlssNrFoveationOffsetY { 0.0f };
+    CustomOptional<int> DlssNrFoveationShowZones { 0 };
 
     CustomOptional<bool> DlssNrSpatialCompression { false };
     CustomOptional<float> DlssNrSpatialCenterX { 80.0f };
@@ -992,6 +1010,9 @@ class Config
     CustomOptional<bool> FGXeFGForceBorderless { false };
     CustomOptional<bool> XeFGDepthResample { true };
     CustomOptional<bool> XeFGPaceWithFpsCap { true };
+    CustomOptional<bool> XeMfgDynamic { false };
+    CustomOptional<int> XeMfgDynamicTargetFps { 0 };
+    CustomOptional<bool> XeMfgForceUiRecomposition { false };
 
     // DLSSG
     CustomOptional<int> FGDLSSGInterpolationCount { 1 }; // For Opti's own SL instance

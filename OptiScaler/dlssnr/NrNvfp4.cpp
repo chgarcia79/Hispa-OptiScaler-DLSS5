@@ -19,7 +19,9 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <vector>
 
 namespace DlssNr::Nvfp4
@@ -50,6 +52,8 @@ unsigned gHostProblemPreset = 0, gEvaluatingPreset = 0;
 std::string gHostProblem; // why the host could not be made or could not run
 std::atomic<unsigned> gComparisonShown { 0 };
 std::string gComparisonNote;
+// Cached positive SetComplete results for the currently configured asset folder (gAssets).
+// Failures are not cached so retries pick up a repaired install; Configure() clears both on reload.
 std::vector<unsigned> gFourBitCompleteSets;
 std::vector<unsigned> gFp8CompleteSets;
 
@@ -94,11 +98,76 @@ void SetLog(void (*log)(const char* line))
 
 void SetDriverQuery(void* query) { NrHost::SetDriverQuery(query); }
 
+namespace
+{
+bool RecordsHaveBlendWeight(const std::filesystem::path& txt)
+{
+    std::ifstream in(txt);
+    std::string line;
+    while (std::getline(in, line))
+    {
+        std::istringstream words(line);
+        std::string key;
+        if ((words >> key) && key == "blendweight")
+            return true;
+    }
+    return false;
+}
+
+bool ResolveInt8ModelB(const std::filesystem::path& assets, std::filesystem::path& outFolder, unsigned& outSet)
+{
+    std::error_code ec;
+    for (const auto& candidate : { assets / L"int8" / L"modelB", assets / L"modelB" })
+    {
+        if (!std::filesystem::is_regular_file(candidate / L"modelB_i8.plan", ec))
+            continue;
+        for (unsigned s = 1; s <= 7; ++s)
+        {
+            const auto stem = L"int8_set" + std::to_wstring(s);
+            const auto txt = candidate / (stem + L".txt");
+            const auto bin = candidate / (stem + L".bin");
+            if (std::filesystem::is_regular_file(txt, ec) && std::filesystem::is_regular_file(bin, ec) &&
+                RecordsHaveBlendWeight(txt))
+            {
+                outFolder = candidate;
+                outSet = s;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+bool HasInt8PresetB(const std::filesystem::path& assets, unsigned* outSet)
+{
+    std::filesystem::path folder;
+    unsigned set = 0;
+    if (!ResolveInt8ModelB(assets, folder, set))
+        return false;
+    if (outSet != nullptr)
+        *outSet = set;
+    return true;
+}
+
 std::shared_ptr<void> CreateHost(ID3D12Device* device, unsigned preset, unsigned width, unsigned height,
                                  const std::filesystem::path& assets)
 {
     try
     {
+        if (IsInt8PresetB(preset))
+        {
+            std::filesystem::path modelBFolder;
+            unsigned modelBSet = 0;
+            if (!ResolveInt8ModelB(assets, modelBFolder, modelBSet))
+                throw std::runtime_error(
+                    "INT8 Preset B files are missing (expected OptiScaler/nvfp4/int8/modelB/modelB_i8.plan and "
+                    "int8_set<n>.bin/.txt with blendweight)");
+            auto options = NrHost::Int8ModelBOptions(assets / L"int8", modelBFolder);
+            return NrPassRuntime::CreateTrackedHost(
+                device, NrPassRuntime::Model { NrPassRuntime::Backend::Host, modelBSet }, std::move(options), width,
+                height);
+        }
         auto options = IsInt8(preset) ? NrHost::Int8Options(assets / L"int8")
                      : IsFp8(preset)  ? NrHost::Fp8Options(assets / L"fp8")
                                       : NrHost::FourBitOptions(assets, false);
@@ -481,6 +550,12 @@ unsigned long long RetireIdle(ID3D12Device* device, unsigned evaluations)
 }
 
 void FreeRetired(ID3D12Device* device, unsigned long long ticket) { NrFfnV2::FreeRetired(device, ticket); }
+
+void ReleaseUnusedWeights(ID3D12Device* device, unsigned keepFp8Set)
+{
+    NrHost::ReleaseUnusedRecords(device);
+    NrFp8::ReleaseUnusedWeights(device, keepFp8Set);
+}
 
 void Release(ID3D12Device* device)
 {

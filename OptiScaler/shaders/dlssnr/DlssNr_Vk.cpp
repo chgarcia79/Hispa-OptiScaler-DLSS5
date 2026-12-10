@@ -1,11 +1,23 @@
 #include "pch.h"
 
 #include "DlssNr_Vk.h"
+#include "DlssNr_Foveation3Zone.h"
+#include "DlssNr_Spatial.h"
+
+#include <Config.h>
+#include <State.h>
 
 #include "precompile/DlssNr_Shader_Vk.h"
 
 #include <algorithm>
 #include <cstring>
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 DlssNr_Vk::DlssNr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice)
     : Shader_Vk(InName, InDevice, InPhysicalDevice)
@@ -253,8 +265,30 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InCon
     const uint32_t slot = _slot;
     _slot = (_slot + 1) % kSlots;
 
+    DlssNrConstants uploadConstants = InConstants;
+    if (uploadConstants.Mode == DlssNrMode_Resolve)
+    {
+        const Config& cfg = *Config::Instance();
+        State::Instance().dlssNrActiveOutputWidth.store(uploadConstants.Width, std::memory_order_relaxed);
+        State::Instance().dlssNrActiveOutputHeight.store(uploadConstants.Height, std::memory_order_relaxed);
+        State::Instance().dlssNrRunBeforeSR.store(false, std::memory_order_relaxed);
+
+        const auto fovEval = DlssNr::Foveation3Zone::EvaluateConfig(cfg, uploadConstants.Width, uploadConstants.Height, false);
+        const float skinStr = cfg.DlssNrSkinStructure.value_or_default();
+        const bool skinOpt = cfg.DlssNrCalibratorSkinOpt.value_or_default() || skinStr >= 0.0f;
+        uploadConstants.SkinDetail = skinOpt ? (skinStr >= 0.0f ? std::clamp(0.5f + 0.5f * skinStr, 0.25f, 1.5f) : 0.88f) : 1.0f;
+        uploadConstants.SkinColour = skinOpt ? 0.92f : 1.0f;
+        uploadConstants.EnvironmentDetail = 1.0f;
+        uploadConstants.EnvironmentColour = 1.0f;
+
+        const bool regionTone = skinOpt || !fovEval.shouldBypass || cfg.DlssNrSpatialCompression.value_or_default();
+        const float edgeDamp = !fovEval.shouldBypass ? (1.0f - std::clamp(fovEval.effective.contourScale * 0.01f, 0.25f, 1.0f)) : 0.0f;
+        DlssNr::Spatial::PopulateFoveationAndRegionConstants(uploadConstants, fovEval, /*croppedModel=*/false, regionTone, edgeDamp);
+    }
+    uploadConstants = DlssNr::Spatial::SanitizeConstantsForUpload(uploadConstants);
+
     const VkDeviceSize offset = _slotStride * slot;
-    std::memcpy((char*) _mappedConstantBuffer + offset, &InConstants, sizeof(DlssNrConstants));
+    std::memcpy((char*) _mappedConstantBuffer + offset, &uploadConstants, sizeof(DlssNrConstants));
 
     WriteDescriptors(_descriptorSets[slot], offset, InSource, InModel, InOriginal, InMotion, InTarget, InKeep,
                      InSourceLayout, InMotionLayout);

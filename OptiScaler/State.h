@@ -178,6 +178,12 @@ class State
     std::optional<std::wstring> NVNGX_DLSSG_Path;
     bool dlssdActive = false;
     bool dlssNrDriverTooOld = false;
+    std::atomic<bool> dlssNrStartedWithReadSkinFromModel { false };
+    std::atomic<bool> dlssNrReadSkinObserved { false };
+    std::atomic<bool> dlssNrPass1UsesExternalEngine { false };
+    std::atomic<uint32_t> dlssNrActiveOutputWidth { 0 };
+    std::atomic<uint32_t> dlssNrActiveOutputHeight { 0 };
+    std::atomic<bool> dlssNrRunBeforeSR { false };
 
     // optis dlls
     HMODULE optiSlInterposer = nullptr;

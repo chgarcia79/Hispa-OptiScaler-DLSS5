@@ -1,13 +1,23 @@
 #pragma once
 
+#include "DlssNr_Common.h"
+#include "DlssNr_Foveation3Zone.h"
 #include "DlssNr_Guides.h"
 #include "../../../external/peripheral_warp/SpatialWarp.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 namespace DlssNr::Spatial
 {
@@ -225,6 +235,95 @@ inline Constants MakeConstants(const Layout& layout, uint32_t mode, const GuideR
     c.motionScale[0] = mvX;
     c.motionScale[1] = mvY;
     return c;
+}
+
+inline Layout MapFoveation3ZoneLayout(const DlssNr::Foveation3Zone::Evaluation& fov, uint32_t nativeW, uint32_t nativeH,
+                                      float globalScale)
+{
+    Settings s {};
+    s.enabled = !fov.shouldBypass;
+    s.centerX = fov.effective.centerX;
+    s.centerY = fov.effective.centerY;
+    s.workX = std::clamp(fov.effective.centerX + fov.effective.contourX, fov.effective.centerX, 100.0f);
+    s.workY = std::clamp(fov.effective.centerY + fov.effective.contourY, fov.effective.centerY, 100.0f);
+    s.offsetX = std::clamp(fov.effective.offsetX, -MaxCenterOffset(s.centerX), MaxCenterOffset(s.centerX));
+    s.offsetY = std::clamp(fov.effective.offsetY, -MaxCenterOffset(s.centerY), MaxCenterOffset(s.centerY));
+    Layout out = Build(s, nativeW, nativeH, globalScale);
+    out.centerBounds = { fov.centerRect.left, fov.centerRect.top, fov.centerRect.right, fov.centerRect.bottom };
+    out.workBounds = { fov.activeOuterRect.left, fov.activeOuterRect.top, fov.activeOuterRect.right,
+                       fov.activeOuterRect.bottom };
+    return out;
+}
+
+// Trailing 48-byte extension packed into bytes [208..255] of DlssNrConstants (sizeof == 256).
+inline constexpr size_t kExtByteOffset = 208;
+inline constexpr uint32_t kExtMagicMask = 0xFFFFFF00u;
+inline constexpr uint32_t kExtMagicValue = 0x464F5600u; // 'FOV\0'
+inline constexpr uint32_t kExtFlagFov3ZoneFade = 1u << 0;
+inline constexpr uint32_t kExtFlagRegionTone = 1u << 1;
+inline constexpr uint32_t kExtFlagFovCroppedModel = 1u << 2;
+
+struct alignas(4) ConstantsExtension
+{
+    uint32_t extFlags = 0;
+    float fovOuterLeft = 0.0f;
+    float fovOuterTop = 0.0f;
+    float fovOuterRight = 1.0f;
+    float fovOuterBottom = 1.0f;
+    float fovEdgeFade = 0.0f;
+    float fovCenterLeft = 0.0f;
+    float fovCenterTop = 0.0f;
+    float fovCenterRight = 1.0f;
+    float fovCenterBottom = 1.0f;
+    float compressedEdgeDamp = 0.0f;
+    float contourScaleNorm = 1.0f;
+};
+static_assert(kExtByteOffset + sizeof(ConstantsExtension) == sizeof(DlssNrConstants));
+
+inline void PopulateFoveationAndRegionConstants(DlssNrConstants& dst, const DlssNr::Foveation3Zone::Evaluation& fov,
+                                                bool croppedModel, bool regionToneActive, float compressedEdgeDamp)
+{
+    ConstantsExtension ext {};
+    uint32_t flags = 0;
+    if (!fov.shouldBypass)
+    {
+        flags |= kExtFlagFov3ZoneFade;
+        if (croppedModel)
+            flags |= kExtFlagFovCroppedModel;
+        ext.fovOuterLeft = fov.activeOuterRect.left;
+        ext.fovOuterTop = fov.activeOuterRect.top;
+        ext.fovOuterRight = fov.activeOuterRect.right;
+        ext.fovOuterBottom = fov.activeOuterRect.bottom;
+        ext.fovEdgeFade = std::clamp(fov.effective.edgeFade * 0.01f, 0.0f, 0.50f);
+        ext.fovCenterLeft = fov.centerRect.left;
+        ext.fovCenterTop = fov.centerRect.top;
+        ext.fovCenterRight = fov.centerRect.right;
+        ext.fovCenterBottom = fov.centerRect.bottom;
+        ext.contourScaleNorm = std::clamp(fov.effective.contourScale * 0.01f, 0.25f, 1.0f);
+    }
+    if (regionToneActive)
+        flags |= kExtFlagRegionTone;
+    ext.compressedEdgeDamp = std::clamp(compressedEdgeDamp, 0.0f, 1.0f);
+    ext.extFlags = kExtMagicValue | (flags & 0xFFu);
+    std::memcpy(reinterpret_cast<char*>(&dst) + kExtByteOffset, &ext, sizeof(ext));
+}
+
+inline DlssNrConstants SanitizeConstantsForUpload(const DlssNrConstants& src)
+{
+    DlssNrConstants out {};
+    std::memcpy(&out, &src, sizeof(DlssNrConstants));
+    ConstantsExtension ext {};
+    std::memcpy(&ext, reinterpret_cast<const char*>(&out) + kExtByteOffset, sizeof(ext));
+    if ((ext.extFlags & kExtMagicMask) == kExtMagicValue)
+    {
+        ext.extFlags &= 0xFFu;
+        std::memcpy(reinterpret_cast<char*>(&out) + kExtByteOffset, &ext, sizeof(ext));
+    }
+    else
+    {
+        std::memset(reinterpret_cast<char*>(&out) + kExtByteOffset, 0, sizeof(ext));
+    }
+    return out;
 }
 
 } // namespace DlssNr::Spatial

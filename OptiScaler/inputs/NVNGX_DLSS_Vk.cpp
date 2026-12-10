@@ -1124,17 +1124,27 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown(void)
 
     // VkContexts.clear();
 
+    VkDevice deviceToStop = vkDevice;
     vkInstance = nullptr;
     vkPD = nullptr;
     vkDevice = nullptr;
 
     State::Instance().currentFeature = nullptr;
 
-    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsVulkanInited() &&
-        NVNGXProxy::VULKAN_Shutdown() != nullptr)
+    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsVulkanInited())
     {
-        auto result = NVNGXProxy::VULKAN_Shutdown()();
-        NVNGXProxy::SetVulkanInited(false);
+        if (NVNGXProxy::VULKAN_Shutdown() != nullptr)
+        {
+            auto result = NVNGXProxy::VULKAN_Shutdown()();
+            (void) result;
+            NVNGXProxy::SetVulkanInited(false);
+        }
+        else if (NVNGXProxy::VULKAN_Shutdown1() != nullptr)
+        {
+            auto result = NgxDriverShutdown::Call(NVNGXProxy::VULKAN_Shutdown1(), deviceToStop);
+            (void) result;
+            NVNGXProxy::SetVulkanInited(false);
+        }
     }
 
     // Unhooking and cleaning stuff causing issues during shutdown.
@@ -1156,7 +1166,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown1(VkDevice InDevice)
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsVulkanInited() &&
         NVNGXProxy::VULKAN_Shutdown1() != nullptr)
     {
-        auto result = NVNGXProxy::VULKAN_Shutdown1()(InDevice);
+        auto result =
+            NgxDriverShutdown::Call(NVNGXProxy::VULKAN_Shutdown1(), InDevice != VK_NULL_HANDLE ? InDevice : vkDevice);
+        (void) result;
         NVNGXProxy::SetVulkanInited(false);
     }
 

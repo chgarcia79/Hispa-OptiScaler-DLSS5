@@ -130,6 +130,7 @@ std::pair<unsigned, unsigned> Architecture(ID3D12Device* device) {
     }
     Fail("no NVIDIA GPU has the D3D12 adapter's LUID");
 }
+bool IsTuring(std::pair<unsigned, unsigned> a) { return a.first == NV_GPU_ARCHITECTURE_TU100 && a.second != NV_GPU_ARCH_IMPLEMENTATION_TU116 && a.second != NV_GPU_ARCH_IMPLEMENTATION_TU117; }  // RTX 20 (the GTX 16 chips have no tensor cores)
 bool IsAmpere(std::pair<unsigned, unsigned> a) { return a.first == NV_GPU_ARCHITECTURE_GA100 && a.second != NV_GPU_ARCH_IMPLEMENTATION_GA100; }
 bool IsAda(std::pair<unsigned, unsigned> a) { return a.first == NV_GPU_ARCHITECTURE_AD100; }
 bool IsBlackwell2(std::pair<unsigned, unsigned> a) { return a.first == NV_GPU_ARCHITECTURE_GB200; }
@@ -176,6 +177,8 @@ std::shared_ptr<Records> RecordsFor(ID3D12Device* device, const fs::path& folder
     const fs::path bin = folder / (stem + ".bin"), txt = folder / (stem + ".txt");
     auto& d = Devices()[device];
     if (const auto found = d.records.find(bin.string()); found != d.records.end()) return found->second;
+    // Free previously tried weight buffers no longer held by any live Host (#450).
+    std::erase_if(d.records, [](const auto& kv) { return kv.second.use_count() <= 1; });
     auto r = std::make_shared<Records>();
     const auto blob = ReadAll(bin);
     r->Read(txt, bin, blob);
@@ -196,7 +199,7 @@ std::shared_ptr<Records> RecordsFor(ID3D12Device* device, const fs::path& folder
     Check(upload->Map(0, nullptr, &mapped), "record upload map");
     memset(mapped, 0, size_t(bytes));
     memcpy(mapped, blob.data(), blob.size());
-    memcpy(static_cast<unsigned char*>(mapped) + r->blendAt, &kBlendWeight, 2);
+    memcpy(static_cast<unsigned char*>(mapped) + r->blendAt, &r->blendWeight, 2);
     upload->Unmap(0, nullptr);
     NrWeightUpload::Copy(device, r->buffer.Get(), upload.Get(), bytes, D3D12_RESOURCE_STATE_COMMON);
     d.records[bin.string()] = r;
@@ -377,13 +380,23 @@ Host::~Host() {
     if (!impl) return;
     try {
         for (unsigned k = 0; k < Impl::kTimingSlots; ++k) impl->WriteTiming(unsigned((impl->evaluations + k) % Impl::kTimingSlots));
-        if (impl->options.callerTracksGpuLifetime) return;
+        if (impl->options.callerTracksGpuLifetime) {
+            std::lock_guard g(g_mutex);
+            auto& devices = Devices();
+            if (auto found = devices.find(impl->device.Get()); found != devices.end()) {
+                impl->records.reset();
+                std::erase_if(found->second.records, [](const auto& kv) { return kv.second.use_count() <= 1; });
+            }
+            return;
+        }
         std::lock_guard g(g_mutex);
         auto& d = Devices()[impl->device.Get()];
         for (IUnknown* o : {static_cast<IUnknown*>(impl->arena.Get()), static_cast<IUnknown*>(impl->history.Get()), static_cast<IUnknown*>(impl->netout.Get()),
                             static_cast<IUnknown*>(impl->inputcopy.Get()), static_cast<IUnknown*>(impl->views.Get()), static_cast<IUnknown*>(impl->samplers.Get()),
-                            static_cast<IUnknown*>(impl->prepared.Get())})
+                            static_cast<IUnknown*>(impl->prepared.Get()), impl->records ? static_cast<IUnknown*>(impl->records->buffer.Get()) : nullptr})
             if (o) d.retired.emplace_back(o);
+        impl->records.reset();
+        std::erase_if(d.records, [](const auto& kv) { return kv.second.use_count() <= 1; });
     } catch (...) {
     }
 }
@@ -409,11 +422,12 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
     for (const auto& [folder, code0] : options.kernels) {
         std::string code = code0.empty() ? options.code : code0;
         // RTX 40 prefers native sm89 cubins when present and falls back per-file to sm86 in ModuleFile().
-        if (code.empty()) code = IsAmpere(i->arch) ? "sm86" : IsAda(i->arch) ? "sm89" : IsBlackwell2(i->arch) ? "sm120" : "";
+        if (code.empty()) code = IsAmpere(i->arch) ? "sm86" : IsAda(i->arch) ? "sm89" : IsBlackwell2(i->arch) ? "sm120" : IsTuring(i->arch) && options.recordsName == "int8_set" ? "sm75" : "";
         if (code.empty()) Fail("this GPU (architecture 0x" + [&] { char b[16]; snprintf(b, sizeof b, "%x", i->arch.first); return std::string(b); }() + ") is not an RTX 30, 40 or 50 series GPU");
         const bool labOnly = code == "sm86ptx" || code == "nvidia";
         if (labOnly && !options.lab) Fail("the " + code + " code is a lab reference only (set NR_HOST_LAB=1)");
-        const bool fits = code == "sm86" ? IsAmpere(i->arch) || IsAda(i->arch)
+        const bool fits = code == "sm75" ? IsTuring(i->arch) && options.recordsName == "int8_set"
+                        : code == "sm86" ? IsAmpere(i->arch) || IsAda(i->arch)
                         : code == "sm89" ? IsAda(i->arch)
                         : code == "sm120" || code == "nvidia" ? IsBlackwell2(i->arch)
                         : code == "sm86ptx" ? (IsAmpere(i->arch) || IsAda(i->arch) || IsBlackwell2(i->arch)) : false;
@@ -421,6 +435,12 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
         codes.insert(code);
         ReadFolder(folder, code, choices);
     }
+    if (!options.fixes.empty())
+        for (auto& [launch, list] : choices)
+            for (auto& c : list) {
+                std::error_code error;
+                if (fs::exists(options.fixes / ModuleFile(c), error)) c.folder = options.fixes;
+            }
     if (options.mixedOriginal && set == 0)
         ReadFolder(options.plan.parent_path() / "mixed", "sm120", mixedChoices);
     for (const auto& c : codes) i->kindText += (i->kindText.empty() ? "" : "+") + c;
@@ -833,11 +853,18 @@ Options Int8Options(const fs::path& folder) {
     o.recordsName = "int8_set";
     o.kernels.push_back({folder, std::string()});
     o.code = Narrow(Env(L"NR_HOST_CODE"));
-    if (!o.code.empty() && o.code != "sm86" && o.code != "sm89" && o.code != "sm120") Fail("NR_HOST_CODE must be sm86, sm89 or sm120 for the INT8 models");
+    if (!o.code.empty() && o.code != "sm75" && o.code != "sm86" && o.code != "sm89" && o.code != "sm120") Fail("NR_HOST_CODE must be sm75, sm86, sm89 or sm120 for the INT8 models");
     o.barriersAll = Env(L"NR_HOST_BARRIERS") == L"all";
     o.trace = Env(L"NR_HOST_TRACE");
     o.report = Env(L"NR_HOST_REPORT");
     o.timing = Env(L"NR_HOST_TIMING");
+    return o;
+}
+
+Options Int8ModelBOptions(const fs::path& int8Folder, const fs::path& modelBFolder) {
+    Options o = Int8Options(int8Folder);
+    o.plan = modelBFolder / "modelB_i8.plan";
+    o.records = modelBFolder;
     return o;
 }
 
@@ -870,6 +897,15 @@ void ReleaseDevice(ID3D12Device* device) {
         for (const auto& [path, module] : state.modules) api.destroyModule(device, module);
     }
     devices.erase(found);
+}
+
+void ReleaseUnusedRecords(ID3D12Device* device) {
+    NrWeightUpload::Collect();
+    std::lock_guard g(g_mutex);
+    auto& devices = Devices();
+    const auto found = devices.find(device);
+    if (found == devices.end()) return;
+    std::erase_if(found->second.records, [](const auto& kv) { return kv.second.use_count() <= 1; });
 }
 void SetLog(void (*log)(const char*)) { g_log = log; }
 void SetDriverQuery(void* query) { g_driverQuery = query; }

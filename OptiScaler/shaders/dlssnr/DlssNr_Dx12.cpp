@@ -39,11 +39,22 @@
 #include "DlssNr_Nvfp4Bridge.h"
 #include "DlssNr_CompareModelBridge.h"
 #include "DlssNr_PassBorrowBridge.h"
+#include "DlssNr_Foveation3Zone.h"
+#include "DlssNr_Spatial.h"
+#include <dlssnr/DlssNr_ModelParameters.h>
 #include <dlssnr/DlssNr_NativeBlend.h>
+#include <dlssnr/DlssNr_Weights.h>
 #include "precompile/DlssNr_Shader.h"
 #include "precompile/dlssnr_image_adjust_Shader.h"
 #include "precompile/dlssnr_residual_Shader.h"
 #include "../output_scaling/OS_Dx12.h"
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 static_assert(DXGI_FORMAT_R16G16B16A16_TYPELESS == 9 && DXGI_FORMAT_R16G16B16A16_FLOAT == 10 &&
               DXGI_FORMAT_R11G11B10_FLOAT == 26 && DXGI_FORMAT_R8G8B8A8_TYPELESS == 27 &&
@@ -227,16 +238,25 @@ struct NrState
     bool passCreateFailed[10] = {};
     bool passPendingSubmission[10] = {};
     unsigned long long passCreateEpoch[10] = {};
+    unsigned long long passCreateDispatch[10] = {};
 
     bool featurePendingSubmission = false;
     unsigned long long featureCreateEpoch = 0;
+    unsigned long long featureCreateDispatch = 0;
+    unsigned long long dispatchCounter = 0;
+    bool nativeHostActive = false;
     bool beforeUpscale = false;
     bool rayReconstruction = false;
+
+    uint32_t startupSettleW = 0, startupSettleH = 0, startupSettleWorkW = 0, startupSettleWorkH = 0, startupSettleSubW = 0;
+    bool startupSettleBeforeSr = false;
+    uint32_t startupSettleFrames = 0;
 
     // The model cannot read and write one resource, so the frame is staged through these.
     ID3D12Resource* colorCopy = nullptr;
     ID3D12Resource* output = nullptr;
     ID3D12Resource* passScratch = nullptr;
+    ID3D12Resource* reapplyScratch = nullptr;
     bool passScratchFailed = false;
 
     // ResidualAcrossRR v2 surfaces and pairing state.
@@ -397,8 +417,15 @@ struct NrState
     float builtLocalTone = 0.0f;
     float builtSkinStructure = 0.0f;
     bool builtAutoMask = false;
+    bool builtReadSkinFromModel = false;
+    std::string builtWeightsKey;
     unsigned int builtPassPreset[10] = {};
     unsigned int builtPassStyle[10] = {};
+    float builtPassIntensity[10] = {};
+    float builtPassStructure[10] = {};
+    float builtPassTone[10] = {};
+    float builtPassSkin[10] = {};
+    bool builtPassAutoMask[10] = {};
     unsigned long long settledAt = 0;
 
     // Once something fails there is no recovering it mid-session, and retrying every frame turns a
@@ -827,6 +854,7 @@ void ReleaseSurfacesIfFormatChanged(DXGI_FORMAT needed)
 
     ParkNrFeature(g_nr.feature);
     g_nr.featurePendingSubmission = false;
+    g_nr.nativeHostActive = false;
 
     // The extras go with it: they were built for this raster and this tuning too.
     for (unsigned int i = 0; i < 10; ++i)
@@ -838,9 +866,9 @@ void ReleaseSurfacesIfFormatChanged(DXGI_FORMAT needed)
     }
 
     for (ID3D12Resource** r :
-         { &g_nr.output, &g_nr.passScratch, &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.hdrCopySpare, &g_nr.colorSmall,
-           &g_nr.outputNative, &g_nr.residualEdited, &g_nr.residualHistory[0], &g_nr.residualHistory[1],
-           &g_nr.residualComposed })
+         { &g_nr.output, &g_nr.passScratch, &g_nr.reapplyScratch, &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.hdrCopySpare,
+           &g_nr.colorSmall, &g_nr.outputNative, &g_nr.residualEdited, &g_nr.residualHistory[0],
+           &g_nr.residualHistory[1], &g_nr.residualComposed })
         ParkNrResource(*r);
 
     g_nr.passScratchFailed = false;
@@ -1395,20 +1423,130 @@ uint32_t GetConfiguredPassStyle(const Config& cfg, unsigned int pass)
     }
 }
 
+bool IsPassReapply(const Config& cfg, unsigned int pass)
+{
+    if (pass == 0)
+        return false;
+    if (pass == 1 && cfg.DlssNrPass2Reapply.value_or_default())
+        return true;
+    if (pass == 2 && cfg.DlssNrPass3Reapply.value_or_default())
+        return true;
+    return DlssNr::Profiles::PassReapplies(cfg, pass);
+}
+
+unsigned int CountReapplyRun(const Config& cfg, unsigned int pass, unsigned int end)
+{
+    unsigned int run = 0;
+    while (pass + run < end && IsPassReapply(cfg, pass + run))
+        ++run;
+    return run;
+}
+
+float ResolvePassIntensity(const Config& cfg, unsigned int pass)
+{
+    const float base = cfg.DlssNrIntensity.value_or_default();
+    return (pass >= 1 && pass - 1 < std::size(cfg.DlssNrPassOverrides))
+               ? cfg.DlssNrPassOverrides[pass - 1].intensity.value_or(base)
+               : base;
+}
+
+float ResolvePassStructure(const Config& cfg, unsigned int pass)
+{
+    const float base = cfg.DlssNrLocalStructure.value_or_default();
+    return (pass >= 1 && pass - 1 < std::size(cfg.DlssNrPassOverrides))
+               ? cfg.DlssNrPassOverrides[pass - 1].structure.value_or(base)
+               : base;
+}
+
+float ResolvePassTone(const Config& cfg, unsigned int pass)
+{
+    if (pass == 0)
+        return cfg.DlssNrLocalTone.value_or_default();
+    return (pass - 1 < std::size(cfg.DlssNrPassOverrides))
+               ? cfg.DlssNrPassOverrides[pass - 1].tone.value_or(0.0f)
+               : 0.0f;
+}
+
+float ResolvePassSkin(const Config& cfg, unsigned int pass)
+{
+    const float base = cfg.DlssNrSkinStructure.value_or_default();
+    return (pass >= 1 && pass - 1 < std::size(cfg.DlssNrPassOverrides))
+               ? cfg.DlssNrPassOverrides[pass - 1].skin.value_or(base)
+               : base;
+}
+
+bool ResolvePassAutoMask(const Config& cfg, unsigned int pass)
+{
+    const bool base = cfg.DlssNrAutoMask.value_or_default();
+    return (pass >= 1 && pass - 1 < std::size(cfg.DlssNrPassOverrides))
+               ? cfg.DlssNrPassOverrides[pass - 1].autoMask.value_or(base)
+               : base;
+}
+
+std::string ResolveEffectiveSetA(const Config& cfg)
+{
+    std::string setA = cfg.DlssNrWeightsSetA.value_or(cfg.DlssNrWeightsSet.value_or_default());
+    if (DlssNr::WeightsRules::IsAuto(setA))
+        setA.clear();
+    return setA;
+}
+
+std::string ResolveEffectiveSetB(const Config& cfg)
+{
+    const std::string presetB =
+        DlssNr::WeightsRules::NormalizePresetBSelection(cfg.DlssNrPresetBWeightsSet.value_or_default());
+    if (!presetB.empty())
+        return presetB;
+    if (cfg.DlssNrPresetBWeightsSet.has_value())
+        return {};
+    return DlssNr::WeightsRules::NormalizePresetBSelection(
+        cfg.DlssNrWeightsSetB.value_or(cfg.DlssNrWeightsSet.value_or_default()));
+}
+
+std::string ComputeConfigWeightsKey(const Config& cfg)
+{
+    const unsigned int want0 = (unsigned int) cfg.DlssNrPreset.value_or_default();
+    const bool ext0 = DlssNr::Nvfp4::UsesNativeHost(want0);
+    const bool readSkin = cfg.DlssNrReadSkinFromModel.value_or_default() &&
+                          DlssNr::SupportsReadSkinFromModel(true, ext0);
+    return DlssNr::WeightsRules::BuiltKey(ResolveEffectiveSetA(cfg), ResolveEffectiveSetB(cfg), readSkin);
+}
+
+void SelectWeightsAndLog(HMODULE forwarder, const Config& cfg)
+{
+    if (forwarder == nullptr)
+        return;
+    DlssNr::Weights::Exports exports {};
+    DlssNr::Weights::Load(exports, forwarder);
+    DlssNr::Weights::Select(exports, ResolveEffectiveSetA(cfg), ResolveEffectiveSetB(cfg), " DX12");
+    const auto takeLog = (DlssNr::Weights::TakeLogFn) GetProcAddress(forwarder, "dlssnr_weights_take_log");
+    DlssNr::Weights::LogReads(takeLog, " DX12");
+}
+
 bool TuningMatchesFeature(const Config& cfg)
 {
-    if (g_nr.builtPreset != cfg.DlssNrPreset.value_or_default() ||
+    const unsigned int want0 = (unsigned int) cfg.DlssNrPreset.value_or_default();
+    const bool readSkin = cfg.DlssNrReadSkinFromModel.value_or_default() &&
+                          DlssNr::SupportsReadSkinFromModel(true, DlssNr::Nvfp4::UsesNativeHost(want0));
+    if (g_nr.builtPreset != want0 ||
         g_nr.builtIntensity != cfg.DlssNrIntensity.value_or_default() ||
         g_nr.builtStyle != cfg.DlssNrStyle.value_or_default() ||
         g_nr.builtLocalStructure != cfg.DlssNrLocalStructure.value_or_default() ||
         g_nr.builtLocalTone != cfg.DlssNrLocalTone.value_or_default() ||
         g_nr.builtSkinStructure != cfg.DlssNrSkinStructure.value_or_default() ||
-        g_nr.builtAutoMask != cfg.DlssNrAutoMask.value_or_default())
+        g_nr.builtAutoMask != cfg.DlssNrAutoMask.value_or_default() ||
+        g_nr.builtReadSkinFromModel != readSkin ||
+        g_nr.builtWeightsKey != ComputeConfigWeightsKey(cfg))
         return false;
     for (unsigned int pass = 1; pass < 10; ++pass)
     {
         if (g_nr.builtPassPreset[pass] != GetConfiguredPassPreset(cfg, pass) ||
-            g_nr.builtPassStyle[pass] != GetConfiguredPassStyle(cfg, pass))
+            g_nr.builtPassStyle[pass] != GetConfiguredPassStyle(cfg, pass) ||
+            g_nr.builtPassIntensity[pass] != ResolvePassIntensity(cfg, pass) ||
+            g_nr.builtPassStructure[pass] != ResolvePassStructure(cfg, pass) ||
+            g_nr.builtPassTone[pass] != ResolvePassTone(cfg, pass) ||
+            g_nr.builtPassSkin[pass] != ResolvePassSkin(cfg, pass) ||
+            g_nr.builtPassAutoMask[pass] != ResolvePassAutoMask(cfg, pass))
             return false;
     }
     return true;
@@ -1416,17 +1554,26 @@ bool TuningMatchesFeature(const Config& cfg)
 
 void RecordBuiltTuning(const Config& cfg)
 {
-    g_nr.builtPreset = cfg.DlssNrPreset.value_or_default();
+    const unsigned int want0 = (unsigned int) cfg.DlssNrPreset.value_or_default();
+    g_nr.builtPreset = want0;
     g_nr.builtIntensity = cfg.DlssNrIntensity.value_or_default();
     g_nr.builtStyle = cfg.DlssNrStyle.value_or_default();
     g_nr.builtLocalStructure = cfg.DlssNrLocalStructure.value_or_default();
     g_nr.builtLocalTone = cfg.DlssNrLocalTone.value_or_default();
     g_nr.builtSkinStructure = cfg.DlssNrSkinStructure.value_or_default();
     g_nr.builtAutoMask = cfg.DlssNrAutoMask.value_or_default();
+    g_nr.builtReadSkinFromModel = cfg.DlssNrReadSkinFromModel.value_or_default() &&
+                                  DlssNr::SupportsReadSkinFromModel(true, DlssNr::Nvfp4::UsesNativeHost(want0));
+    g_nr.builtWeightsKey = ComputeConfigWeightsKey(cfg);
     for (unsigned int pass = 1; pass < 10; ++pass)
     {
         g_nr.builtPassPreset[pass] = GetConfiguredPassPreset(cfg, pass);
         g_nr.builtPassStyle[pass] = GetConfiguredPassStyle(cfg, pass);
+        g_nr.builtPassIntensity[pass] = ResolvePassIntensity(cfg, pass);
+        g_nr.builtPassStructure[pass] = ResolvePassStructure(cfg, pass);
+        g_nr.builtPassTone[pass] = ResolvePassTone(cfg, pass);
+        g_nr.builtPassSkin[pass] = ResolvePassSkin(cfg, pass);
+        g_nr.builtPassAutoMask[pass] = ResolvePassAutoMask(cfg, pass);
     }
 }
 
@@ -1711,7 +1858,8 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
     for (uint32_t i = 0; i < kUavCount; ++i)
         DlssNr::MipSubresource::CreateTopMipUav(_device, uavs[i], currentHeap.GetUavCPU(i));
 
-    if (!CreateConstantsBuffer(_device, _constantBuffers[slot], InConstants, currentHeap.GetCbvCPU(0)))
+    const DlssNrConstants uploadConstants = DlssNr::Spatial::SanitizeConstantsForUpload(InConstants);
+    if (!CreateConstantsBuffer(_device, _constantBuffers[slot], uploadConstants, currentHeap.GetCbvCPU(0)))
     {
         LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
         return false;
@@ -1725,8 +1873,8 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
 
     // Sized from the constants rather than from a resource, because the pass that shrinks the proxy
     // writes fewer pixels than its source has.
-    const UINT dispatchWidth = (InConstants.Width + _numThreadsX - 1) / _numThreadsX;
-    const UINT dispatchHeight = (InConstants.Height + _numThreadsY - 1) / _numThreadsY;
+    const UINT dispatchWidth = (uploadConstants.Width + _numThreadsX - 1) / _numThreadsX;
+    const UINT dispatchHeight = (uploadConstants.Height + _numThreadsY - 1) / _numThreadsY;
     InCmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
 
     return true;
@@ -2079,12 +2227,77 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (!std::isfinite(workScale))
         workScale = 1.0f;
     workScale = workScale < 0.25f ? 0.25f : (workScale > 2.0f ? 2.0f : workScale);
-    const auto workWidth = (unsigned int) (width * workScale + 0.5f);
-    const auto workHeight = (unsigned int) (height * workScale + 0.5f);
-    const bool reduced = workWidth != width || workHeight != height;
+
+    State::Instance().dlssNrActiveOutputWidth.store(width, std::memory_order_relaxed);
+    State::Instance().dlssNrActiveOutputHeight.store(height, std::memory_order_relaxed);
+    State::Instance().dlssNrRunBeforeSR.store(frame.BeforeUpscale, std::memory_order_relaxed);
+    ++g_nr.dispatchCounter;
+
+    const auto EnsureSeparateOutputPassthrough = [&]()
+    {
+        if (colour != nullptr && target != nullptr && colour != target)
+        {
+            const D3D12_RESOURCE_STATES colArrival =
+                Config::Instance()->ColorResourceBarrier.has_value()
+                    ? (D3D12_RESOURCE_STATES) Config::Instance()->ColorResourceBarrier.value()
+                    : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            Barrier(cmdList, colour, colArrival, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            TransitionTarget(D3D12_RESOURCE_STATE_COPY_DEST);
+            DlssNr::MipSubresource::CopyTopLevelSubresourceDx12(cmdList, target, colour, width, height);
+            TransitionTarget(outputArrival);
+            Barrier(cmdList, colour, D3D12_RESOURCE_STATE_COPY_SOURCE, colArrival);
+        }
+        else if (targetState != outputArrival)
+        {
+            TransitionTarget(outputArrival);
+        }
+    };
+
+    const auto fovEval = DlssNr::Foveation3Zone::EvaluateConfig(cfg, width, height, frame.BeforeUpscale);
+    const bool fovActive = !fovEval.shouldBypass && fovEval.workingW > 0 && fovEval.workingH > 0;
+    const auto spatialLayout = DlssNr::Spatial::MapFoveation3ZoneLayout(fovEval, width, height, workScale);
+    if (fovActive)
+        workScale = (std::min)(workScale, 1.0f);
+
+    const unsigned int workWidth =
+        fovActive ? (std::min)(width, DlssNr::Spatial::EvenExtent(fovEval.workingW, (double) workScale))
+                  : (unsigned int) (width * workScale + 0.5f);
+    const unsigned int workHeight =
+        fovActive ? (std::min)(height, DlssNr::Spatial::EvenExtent(fovEval.workingH, (double) workScale))
+                  : (unsigned int) (height * workScale + 0.5f);
+    const bool reduced = fovActive || workWidth != width || workHeight != height;
     const unsigned int configuredPasses = std::clamp(cfg.DlssNrPasses.value_or_default(), 1u, 10u);
     const bool proxyBackend = cfg.DlssNrUseProxy.value_or_default();
     const unsigned int requestedPasses = proxyBackend ? 1u : configuredPasses;
+
+    if (!cfg.DlssNrReserveAtStart.value_or_default() && g_nr.feature == nullptr && !g_nr.nativeHostActive)
+    {
+        if (!cfg.DlssNrApplyModel.value_or_default())
+        {
+            EnsureSeparateOutputPassthrough();
+            device->Release();
+            return;
+        }
+        const uint32_t subW = frame.RenderSubrectWidth != 0 ? frame.RenderSubrectWidth : guideWidth;
+        if (g_nr.startupSettleW != width || g_nr.startupSettleH != height || g_nr.startupSettleWorkW != workWidth ||
+            g_nr.startupSettleWorkH != workHeight || g_nr.startupSettleSubW != subW ||
+            g_nr.startupSettleBeforeSr != frame.BeforeUpscale)
+        {
+            g_nr.startupSettleW = width;
+            g_nr.startupSettleH = height;
+            g_nr.startupSettleWorkW = workWidth;
+            g_nr.startupSettleWorkH = workHeight;
+            g_nr.startupSettleSubW = subW;
+            g_nr.startupSettleBeforeSr = frame.BeforeUpscale;
+            g_nr.startupSettleFrames = 0;
+        }
+        if (++g_nr.startupSettleFrames < 12u)
+        {
+            EnsureSeparateOutputPassthrough();
+            device->Release();
+            return;
+        }
+    }
 
     const bool keepOnFlip = cfg.DlssNrKeepModelOnFormatFlip.value_or_default();
     if (!keepOnFlip)
@@ -2108,15 +2321,16 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     const bool resolutionChanged = g_nr.width != width || g_nr.height != height ||
                                    g_nr.workWidth != workWidth || g_nr.workHeight != workHeight;
+    const bool modelBuilt = g_nr.feature != nullptr || g_nr.nativeHostActive;
     const bool placementChanged =
-        g_nr.feature != nullptr &&
+        modelBuilt &&
         (g_nr.beforeUpscale != frame.BeforeUpscale || g_nr.rayReconstruction != frame.RayReconstruction);
 
     {
         const DXGI_FORMAT haveFormat = g_nr.output != nullptr ? g_nr.output->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
         const bool wouldRebuild =
             DlssNr::SurfacesStale((int) haveFormat, (int) colourFormat) ||
-            (g_nr.feature != nullptr && (resolutionChanged || placementChanged));
+            (modelBuilt && (resolutionChanged || placementChanged));
         const DlssNr::ModelSetup setup { (int) colourFormat, width, height, workWidth, workHeight,
                                          frame.BeforeUpscale, frame.RayReconstruction };
         const bool wasStanding = g_nr.rebuildGuard.standing;
@@ -2135,6 +2349,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (!allowRun)
         {
             g_nr.reset = true;
+            EnsureSeparateOutputPassthrough();
             device->Release();
             return;
         }
@@ -2146,10 +2361,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (tuningChanged)
         g_nr.residualHistoryPrimed = false;
 
-    if (g_nr.feature != nullptr && (resolutionChanged || tuningChanged || placementChanged))
+    if ((g_nr.feature != nullptr || g_nr.nativeHostActive) && (resolutionChanged || tuningChanged || placementChanged))
     {
         ParkNrFeature(g_nr.feature);
         g_nr.featurePendingSubmission = false;
+        g_nr.nativeHostActive = false;
 
         for (unsigned int i = 0; i < 10; ++i)
         {
@@ -2159,6 +2375,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             g_nr.passPendingSubmission[i] = false;
         }
 
+        const unsigned int keepFp8 = DlssNr::Nvfp4::Fp8Set((unsigned int) cfg.DlssNrPreset.value_or_default());
+        DlssNr::Weights::ReleasePreviousCopies(device, keepFp8);
+
         if (resolutionChanged || placementChanged)
         {
             if (placementChanged)
@@ -2166,6 +2385,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
             ParkNrResource(g_nr.output);
             ParkNrResource(g_nr.passScratch);
+            ParkNrResource(g_nr.reapplyScratch);
             ParkNrResource(g_nr.colorCopy);
             ParkNrResource(g_nr.hdrCopy);
             ParkNrResource(g_nr.hdrCopySpare);
@@ -2280,83 +2500,137 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             LOG_INFO("DLSS-NR: white point meter up, {}x{} tiles", kDlssNrMeterGrid, kDlssNrMeterGrid);
     }
 
-    if (g_nr.feature == nullptr && g_nr.output != nullptr && g_nr.colorCopy != nullptr &&
+    if (g_nr.feature == nullptr && !g_nr.nativeHostActive && g_nr.output != nullptr && g_nr.colorCopy != nullptr &&
         g_nr.hdrCopy != nullptr)
     {
-        auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-
-        if (!snippet.has_value())
-            snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
-
-        if (!snippet.has_value())
+        unsigned int wantPreset0 = (unsigned int) cfg.DlssNrPreset.value_or_default();
+        if (wantPreset0 == 2u)
         {
-            g_nr.failed = true;
-            g_nr.reason = "nvngx_dlssnr.dll was not found beside OptiScaler or the game";
-            LOG_ERROR("DLSS-NR unavailable: {}", g_nr.reason);
-            device->Release();
-            return;
-        }
-
-        SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
-        DlssNr::Nvfp4Bridge::ApplyWeightsFolder(g_nr.forwarder, cfg);
-        const unsigned int wantPreset0 = (unsigned int) cfg.DlssNrPreset.value_or_default();
-        DlssNr::Nvfp4Bridge::ConfigureForPresets(&wantPreset0, 1);
-        g_nr.feature =
-            g_nr.create(snippet->wstring().c_str(), State::Instance().NVNGX_ApplicationDataPath.c_str(),
-                        device, cmdList, g_nr.capabilityParams, workWidth, workHeight,
-                        (int) DlssNr::Nvfp4Bridge::RuntimePresetFor(wantPreset0),
-                        cfg.DlssNrIntensity.value_or_default(), ResolvePassStyle(cfg, 0),
-                        cfg.DlssNrLocalStructure.value_or_default(), cfg.DlssNrLocalTone.value_or_default(),
-                        cfg.DlssNrSkinStructure.value_or_default(),
-                        cfg.DlssNrAutoMask.value_or_default() ? 1 : 0,
-                        1);
-
-        if (g_nr.feature == nullptr)
-        {
-            g_nr.featurePendingSubmission = false;
-            g_nr.failed = true;
-            g_nr.reason = "the model would not initialise";
-            const auto initResult = (unsigned int) (g_nr.lastInit != nullptr ? *g_nr.lastInit : 0);
-            const auto createResult = (unsigned int) (g_nr.lastCreate != nullptr ? *g_nr.lastCreate : 0);
-            if (DlssNr::DriverGate::RefusesDirectRuntime(initResult, ::State::Instance().isRunningOnLinux) ||
-                DlssNr::DriverGate::RefusesDirectRuntime(createResult, ::State::Instance().isRunningOnLinux))
+            unsigned int int8Set = 0;
+            const auto snippetCheck = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
+            const auto snippetExeCheck = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+            if (!snippetCheck.has_value() && !snippetExeCheck.has_value() &&
+                DlssNr::Nvfp4::HasInt8PresetB(DlssNr::Nvfp4Bridge::AssetsPath(), &int8Set))
             {
-                g_nr.reason = DlssNr::DriverGate::UnsupportedDriverReason;
+                wantPreset0 = DlssNr::Nvfp4::ModelInt8PresetB;
             }
-            LOG_ERROR("DLSS-NR create failed: init 0x{:X} ({}), create 0x{:X} ({})", initResult,
-                      NgxResultName(initResult), createResult, NgxResultName(createResult));
+        }
+        const bool pass0NativeHost = DlssNr::Nvfp4::UsesNativeHost(wantPreset0);
+        State::Instance().dlssNrPass1UsesExternalEngine.store(pass0NativeHost, std::memory_order_relaxed);
+
+        DlssNr::ModelSettings model0 {};
+        model0.preset = DlssNr::Nvfp4Bridge::RuntimePresetFor(wantPreset0);
+        model0.requested = wantPreset0;
+        model0.style = (unsigned int) ResolvePassStyle(cfg, 0);
+        model0.intensity = cfg.DlssNrIntensity.value_or_default();
+        model0.localStructure = cfg.DlssNrLocalStructure.value_or_default();
+        model0.localTone = cfg.DlssNrLocalTone.value_or_default();
+        model0.skinStructure = cfg.DlssNrSkinStructure.value_or_default();
+        model0.autoMask = cfg.DlssNrAutoMask.value_or_default();
+        model0.presetBInt8 = DlssNr::Nvfp4::IsInt8PresetB(wantPreset0);
+        DlssNr::ApplyReadSkinFromModel(model0, cfg.DlssNrReadSkinFromModel.value_or_default(), true, pass0NativeHost);
+        if (!State::Instance().dlssNrReadSkinObserved.exchange(true, std::memory_order_relaxed))
+            State::Instance().dlssNrStartedWithReadSkinFromModel.store(model0.readSkinFromModel, std::memory_order_relaxed);
+
+        if (pass0NativeHost)
+        {
+            DlssNr::Nvfp4Bridge::ConfigureForPresets(&wantPreset0, 1);
+            g_nr.nativeHostActive = true;
+            g_nr.width = width;
+            g_nr.height = height;
+            g_nr.beforeUpscale = frame.BeforeUpscale;
+            g_nr.rayReconstruction = frame.RayReconstruction;
+            g_nr.reset = true;
+            RecordBuiltTuning(cfg);
+            LOG_INFO("DLSS-NR native host active {}: target {}x{}, model {}x{}, preset {} ({})",
+                     frame.BeforeUpscale ? "before SR" : "after SR", width, height, workWidth, workHeight, wantPreset0,
+                     DlssNr::Nvfp4::ModelName(wantPreset0));
+        }
+        else
+        {
+            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
+            if (!snippet.has_value())
+                snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+
+            if (!snippet.has_value())
+            {
+                g_nr.failed = true;
+                g_nr.reason = "nvngx_dlssnr.dll was not found beside OptiScaler or the game";
+                LOG_ERROR("DLSS-NR unavailable: {}", g_nr.reason);
+                EnsureSeparateOutputPassthrough();
+                device->Release();
+                return;
+            }
+
+            SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
+            if (g_nr.capabilityParams != nullptr)
+                DlssNr::SetModelTuning(g_nr.capabilityParams, model0);
+            SelectWeightsAndLog(g_nr.forwarder, cfg);
+            DlssNr::Nvfp4Bridge::ConfigureForPresets(&wantPreset0, 1);
+            g_nr.feature =
+                g_nr.create(snippet->wstring().c_str(), State::Instance().NVNGX_ApplicationDataPath.c_str(),
+                            device, cmdList, g_nr.capabilityParams, workWidth, workHeight,
+                            (int) model0.preset,
+                            model0.intensity, (int) model0.style,
+                            model0.localStructure, model0.localTone,
+                            model0.skinStructure,
+                            (model0.autoMask || model0.readSkinFromModel) ? 1 : 0,
+                            1);
+            SelectWeightsAndLog(g_nr.forwarder, cfg);
+
+            if (g_nr.feature == nullptr)
+            {
+                g_nr.featurePendingSubmission = false;
+                g_nr.failed = true;
+                g_nr.reason = "the model would not initialise";
+                const auto initResult = (unsigned int) (g_nr.lastInit != nullptr ? *g_nr.lastInit : 0);
+                const auto createResult = (unsigned int) (g_nr.lastCreate != nullptr ? *g_nr.lastCreate : 0);
+                if (DlssNr::DriverGate::RefusesDirectRuntime(initResult, ::State::Instance().isRunningOnLinux) ||
+                    DlssNr::DriverGate::RefusesDirectRuntime(createResult, ::State::Instance().isRunningOnLinux))
+                {
+                    g_nr.reason = DlssNr::DriverGate::UnsupportedDriverReason;
+                }
+                LOG_ERROR("DLSS-NR create failed: init 0x{:X} ({}), create 0x{:X} ({})", initResult,
+                          NgxResultName(initResult), createResult, NgxResultName(createResult));
+                EnsureSeparateOutputPassthrough();
+                device->Release();
+                return;
+            }
+
+            g_nr.width = width;
+            g_nr.height = height;
+            g_nr.beforeUpscale = frame.BeforeUpscale;
+            g_nr.rayReconstruction = frame.RayReconstruction;
+            g_nr.reset = true;
+            g_nr.featurePendingSubmission = true;
+            g_nr.featureCreateEpoch = frame.SubmissionEpoch;
+            g_nr.featureCreateDispatch = g_nr.dispatchCounter;
+            RecordBuiltTuning(cfg);
+            LOG_INFO("DLSS-NR running {}: target {}x{}, model {}x{}, guides {}x{} (preset {}, intensity {}, style {}, epoch {})",
+                     frame.RayReconstruction ? (frame.BeforeUpscale ? "before RR+SR" : "after RR+SR")
+                                             : (frame.BeforeUpscale ? "before SR" : "after SR"),
+                     width, height, workWidth, workHeight, guideWidth, guideHeight, g_nr.builtPreset,
+                     g_nr.builtIntensity, g_nr.builtStyle, frame.SubmissionEpoch);
+
+            EnsureSeparateOutputPassthrough();
             device->Release();
             return;
         }
-
-        g_nr.width = width;
-        g_nr.height = height;
-        g_nr.beforeUpscale = frame.BeforeUpscale;
-        g_nr.rayReconstruction = frame.RayReconstruction;
-        g_nr.reset = true;
-        g_nr.featurePendingSubmission = true;
-        g_nr.featureCreateEpoch = frame.SubmissionEpoch;
-        RecordBuiltTuning(cfg);
-        LOG_INFO("DLSS-NR running {}: target {}x{}, model {}x{}, guides {}x{} (preset {}, intensity {}, style {}, epoch {})",
-                 frame.RayReconstruction ? (frame.BeforeUpscale ? "before RR+SR" : "after RR+SR")
-                                         : (frame.BeforeUpscale ? "before SR" : "after SR"),
-                 width, height, workWidth, workHeight, guideWidth, guideHeight, g_nr.builtPreset,
-                 g_nr.builtIntensity, g_nr.builtStyle, frame.SubmissionEpoch);
-
-        device->Release();
-        return;
     }
 
-    if (g_nr.feature == nullptr)
+    if (g_nr.feature == nullptr && !g_nr.nativeHostActive)
     {
+        EnsureSeparateOutputPassthrough();
         device->Release();
         return;
     }
 
     if (g_nr.featurePendingSubmission)
     {
-        if (frame.SubmissionEpoch == g_nr.featureCreateEpoch)
+        if (frame.SubmissionEpoch == g_nr.featureCreateEpoch &&
+            (g_nr.dispatchCounter - g_nr.featureCreateDispatch) < 2ull)
         {
+            EnsureSeparateOutputPassthrough();
             device->Release();
             return;
         }
@@ -2367,7 +2641,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     for (unsigned int pass = 1; pass < 10; ++pass)
     {
-        if (pass >= requestedPasses)
+        const unsigned int passPreset = (unsigned int) ResolvePassPreset(cfg, pass);
+        const bool skipNgxFeature = pass >= requestedPasses || IsPassReapply(cfg, pass) ||
+                                    DlssNr::Nvfp4::UsesNativeHost(passPreset);
+        if (skipNgxFeature)
         {
             ParkNrFeature(g_nr.passFeature[pass]);
             g_nr.passNeedsReset[pass] = false;
@@ -2381,8 +2658,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (!g_nr.passPendingSubmission[pass])
             continue;
 
-        if (frame.SubmissionEpoch == g_nr.passCreateEpoch[pass])
+        if (frame.SubmissionEpoch == g_nr.passCreateEpoch[pass] &&
+            (g_nr.dispatchCounter - g_nr.passCreateDispatch[pass]) < 2ull)
         {
+            EnsureSeparateOutputPassthrough();
             device->Release();
             return;
         }
@@ -2395,6 +2674,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     {
         for (unsigned int pass = 1; pass < requestedPasses; ++pass)
         {
+            const unsigned int passPreset = (unsigned int) ResolvePassPreset(cfg, pass);
+            if (IsPassReapply(cfg, pass) || DlssNr::Nvfp4::UsesNativeHost(passPreset))
+                continue;
+
             if (g_nr.passFeature[pass] != nullptr)
                 continue;
 
@@ -2413,23 +2696,34 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             else
             {
                 SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
-                DlssNr::Nvfp4Bridge::ApplyWeightsFolder(g_nr.forwarder, cfg);
-                const unsigned int passPreset = (unsigned int) ResolvePassPreset(cfg, pass);
+                SelectWeightsAndLog(g_nr.forwarder, cfg);
                 DlssNr::Nvfp4Bridge::ConfigureForPresets(&passPreset, 1);
-                // Later passes zero LocalTone to prevent compounding local contrast burn across cascaded passes.
+                DlssNr::ModelSettings passModel {};
+                passModel.preset = DlssNr::Nvfp4Bridge::RuntimePresetFor(passPreset);
+                passModel.requested = passPreset;
+                passModel.style = (unsigned int) ResolvePassStyle(cfg, pass);
+                passModel.intensity = ResolvePassIntensity(cfg, pass);
+                passModel.localStructure = ResolvePassStructure(cfg, pass);
+                passModel.localTone = ResolvePassTone(cfg, pass);
+                passModel.skinStructure = ResolvePassSkin(cfg, pass);
+                passModel.autoMask = ResolvePassAutoMask(cfg, pass);
+                DlssNr::ApplyReadSkinFromModel(passModel, cfg.DlssNrReadSkinFromModel.value_or_default(), true, false);
+                if (g_nr.capabilityParams != nullptr)
+                    DlssNr::SetModelTuning(g_nr.capabilityParams, passModel);
                 g_nr.passFeature[pass] = g_nr.create(
                     snippet->wstring().c_str(), State::Instance().NVNGX_ApplicationDataPath.c_str(), device, cmdList,
                     g_nr.capabilityParams, workWidth, workHeight,
-                    (int) DlssNr::Nvfp4Bridge::RuntimePresetFor(passPreset),
-                    cfg.DlssNrIntensity.value_or_default(), ResolvePassStyle(cfg, pass),
-                    cfg.DlssNrLocalStructure.value_or_default(), 0.0f, cfg.DlssNrSkinStructure.value_or_default(),
-                    cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, 1);
+                    (int) passModel.preset,
+                    passModel.intensity, (int) passModel.style,
+                    passModel.localStructure, passModel.localTone, passModel.skinStructure,
+                    (passModel.autoMask || passModel.readSkinFromModel) ? 1 : 0, 1);
 
                 if (g_nr.passFeature[pass] != nullptr)
                 {
                     g_nr.passNeedsReset[pass] = true;
                     g_nr.passPendingSubmission[pass] = true;
                     g_nr.passCreateEpoch[pass] = frame.SubmissionEpoch;
+                    g_nr.passCreateDispatch[pass] = g_nr.dispatchCounter;
                     LOG_INFO("DLSS-NR: feature for pass {} built at epoch {}; waiting for submission",
                              pass + 1, frame.SubmissionEpoch);
                 }
@@ -2441,6 +2735,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                 }
             }
 
+            EnsureSeparateOutputPassthrough();
             device->Release();
             return;
         }
@@ -2673,6 +2968,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             down.Mode = DlssNrMode_Downsample;
             down.Width = workWidth;
             down.Height = workHeight;
+            if (fovActive)
+                DlssNr::Spatial::PopulateFoveationAndRegionConstants(down, fovEval, /*croppedModel=*/true, false, 0.0f);
             DispatchPass(cmdList, down, modelInput, nullptr, nullptr, nullptr, nullptr,
                                 g_nr.colorSmall, nullptr);
             Barrier(cmdList, g_nr.colorSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2684,7 +2981,46 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     DlssNr::ExposureScan::Tick(device, cmdList);
 
-    ID3D12Resource* depthIn = ReadableGuide(device, cmdList, depth, &g_nr.depthClone, allowMips);
+    ID3D12Resource* depthIn = nullptr;
+    if (depth != nullptr && guideDesc.SampleDesc.Count <= 1 &&
+        (guideDesc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || guideDesc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+         guideDesc.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+         guideDesc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || guideDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+         guideDesc.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) &&
+        _residualPipelineState != nullptr)
+    {
+        if (g_nr.depthClone != nullptr)
+        {
+            const D3D12_RESOURCE_DESC have = g_nr.depthClone->GetDesc();
+            if (have.Width != guideWidth || have.Height != guideHeight || have.Format != DXGI_FORMAT_R32_FLOAT)
+                ParkNrResource(g_nr.depthClone);
+        }
+        if (g_nr.depthClone == nullptr)
+        {
+            g_nr.depthClone = CreateScratch(device, DXGI_FORMAT_R32_FLOAT, guideWidth, guideHeight);
+            if (g_nr.depthClone != nullptr)
+                Barrier(cmdList, g_nr.depthClone, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        if (g_nr.depthClone != nullptr)
+        {
+            Barrier(cmdList, g_nr.depthClone, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            DlssNrConstants unpack {};
+            unpack.Mode = DlssNrResidualMode_ResampleGuide;
+            unpack.Width = guideWidth;
+            unpack.Height = guideHeight;
+            unpack.GuideWidth = guideWidth;
+            unpack.GuideHeight = guideHeight;
+            const bool unpacked = DispatchResidualPass(cmdList, unpack, depth, nullptr, nullptr, nullptr, g_nr.depthClone);
+            Barrier(cmdList, g_nr.depthClone, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (unpacked)
+                depthIn = g_nr.depthClone;
+        }
+    }
+    if (depthIn == nullptr)
+        depthIn = ReadableGuide(device, cmdList, depth, &g_nr.depthClone, allowMips);
     ID3D12Resource* motionIn = ReadableGuide(device, cmdList, motion, &g_nr.motionClone, allowMips);
 
     bool usedDepthFallback = false;
@@ -2723,8 +3059,12 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         return;
     }
 
+    ID3D12Resource* const fullFrameDepth = depthIn;
+    const unsigned int fullFrameDepthW = guideWidth;
+    const unsigned int fullFrameDepthH = guideHeight;
+
     bool matchedGuides = false;
-    if (reduced && workWidth < width && cfg.DlssNrMatchGuides.value_or_default())
+    if (fovActive || (reduced && workWidth < width && cfg.DlssNrMatchGuides.value_or_default()))
     {
         if (g_nr.depthSmall == nullptr)
             g_nr.depthSmall = CreateScratch(device, DXGI_FORMAT_R32_FLOAT, workWidth, workHeight);
@@ -2736,8 +3076,26 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             resize.Mode = DlssNrResidualMode_ResampleGuide;
             resize.Width = workWidth;
             resize.Height = workHeight;
-            resize.GuideWidth = guideWidth;
-            resize.GuideHeight = guideHeight;
+            if (fovActive)
+            {
+                resize.ResidualMotionBaseX =
+                    (uint32_t) std::clamp((long) std::lround(fovEval.activeOuterRect.left * guideWidth), 0l,
+                                          (long) (guideWidth > 0 ? guideWidth - 1 : 0));
+                resize.ResidualMotionBaseY =
+                    (uint32_t) std::clamp((long) std::lround(fovEval.activeOuterRect.top * guideHeight), 0l,
+                                          (long) (guideHeight > 0 ? guideHeight - 1 : 0));
+                resize.GuideWidth = (std::max)(
+                    1u, (std::min)(guideWidth - resize.ResidualMotionBaseX,
+                                   (uint32_t) std::lround(fovEval.activeOuterRect.Width() * guideWidth)));
+                resize.GuideHeight = (std::max)(
+                    1u, (std::min)(guideHeight - resize.ResidualMotionBaseY,
+                                   (uint32_t) std::lround(fovEval.activeOuterRect.Height() * guideHeight)));
+            }
+            else
+            {
+                resize.GuideWidth = guideWidth;
+                resize.GuideHeight = guideHeight;
+            }
             const bool okDepth =
                 DispatchResidualPass(cmdList, resize, depthIn, nullptr, nullptr, nullptr, g_nr.depthSmall);
             const bool okMotion =
@@ -2774,8 +3132,12 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         { renderMotionScale, matchedGuides, frame.MotionVectorsLowResolution, workWidth, workHeight,
           guideWidth, guideHeight, width, height, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
           frame.OutputWidth, frame.OutputHeight });
-    const float mvToWorkX = motionScale.x;
-    const float mvToWorkY = motionScale.y;
+    const float fovScaleInvX =
+        (fovActive && matchedGuides) ? (1.0f / (std::max)(0.10f, spatialLayout.workBounds.right - spatialLayout.workBounds.left)) : 1.0f;
+    const float fovScaleInvY =
+        (fovActive && matchedGuides) ? (1.0f / (std::max)(0.10f, spatialLayout.workBounds.bottom - spatialLayout.workBounds.top)) : 1.0f;
+    const float mvToWorkX = motionScale.x * fovScaleInvX;
+    const float mvToWorkY = motionScale.y * fovScaleInvY;
     if (g_nr.loggedMotionReference != motionScale.referenceW ||
         g_nr.loggedMotionTexture != motionScale.textureW || g_nr.loggedMotionWork != workWidth)
     {
@@ -2830,7 +3192,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     {
         for (unsigned int pass = 1; pass < requestedPasses; ++pass)
         {
-            if (g_nr.passFeature[pass] == nullptr || g_nr.passPendingSubmission[pass])
+            const unsigned int passPreset = (unsigned int) ResolvePassPreset(cfg, pass);
+            const bool needsNgxFeature = !IsPassReapply(cfg, pass) && !DlssNr::Nvfp4::UsesNativeHost(passPreset);
+            if (needsNgxFeature && (g_nr.passFeature[pass] == nullptr || g_nr.passPendingSubmission[pass]))
                 break;
             ++effectivePasses;
         }
@@ -2848,14 +3212,25 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
 
     ID3D12Resource* passInput = modelInput;
+    ID3D12Resource* lastNetworkInput = modelInput;
     ID3D12Resource* passOutput = g_nr.output;
     ID3D12Resource* finalAnswer = nullptr;
     bool outputReadable = false;
     bool scratchReadable = false;
+    bool reapplyScratchReadable = false;
+
+    const auto StateFlagFor = [&](ID3D12Resource* resource) -> bool&
+    {
+        if (resource == g_nr.output)
+            return outputReadable;
+        if (resource == g_nr.reapplyScratch)
+            return reapplyScratchReadable;
+        return scratchReadable;
+    };
 
     const auto MakeModelReadable = [&](ID3D12Resource* resource)
     {
-        bool& readable = resource == g_nr.output ? outputReadable : scratchReadable;
+        bool& readable = StateFlagFor(resource);
         if (!readable)
         {
             Barrier(cmdList, resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2866,7 +3241,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     const auto MakeModelWritable = [&](ID3D12Resource* resource)
     {
-        bool& readable = resource == g_nr.output ? outputReadable : scratchReadable;
+        bool& readable = StateFlagFor(resource);
         if (readable)
         {
             Barrier(cmdList, resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2875,43 +3250,77 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
     };
 
+    const auto PickNextWritableOutput = [&](ID3D12Resource* avoidA, ID3D12Resource* avoidB) -> ID3D12Resource*
+    {
+        if (g_nr.output != avoidA && g_nr.output != avoidB)
+            return g_nr.output;
+        if (g_nr.passScratch != nullptr && g_nr.passScratch != avoidA && g_nr.passScratch != avoidB)
+            return g_nr.passScratch;
+        if (g_nr.reapplyScratch == nullptr)
+            g_nr.reapplyScratch = CreateScratch(device, colourFormat, workWidth, workHeight);
+        return g_nr.reapplyScratch != nullptr ? g_nr.reapplyScratch : g_nr.passScratch;
+    };
+
     int result = NVSDK_NGX_Result_Success;
     std::array<NrPassBorrow::Cut, 10> passCuts {};
     unsigned int netEvaluations = 0;
-    DlssNr::PassBorrowBridge::BuildPassCuts(cfg, effectivePasses, passCuts, netEvaluations);
+    for (unsigned int pass = 0; pass < effectivePasses && pass < 10; ++pass)
+    {
+        if (pass > 0 && IsPassReapply(cfg, pass))
+            continue;
+        if (netEvaluations == 0)
+        {
+            passCuts[netEvaluations++] = NrPassBorrow::Cut::None;
+        }
+        else
+        {
+            const auto bc = DlssNr::Profiles::PassBorrow(cfg, pass);
+            passCuts[netEvaluations++] = NrPassBorrow::ChooseCut(bc.transformer, bc.below, bc.level);
+        }
+    }
     NrPassBorrow::BeginFrame(cmdList, passCuts.data(), netEvaluations);
     unsigned int evalIdx = 0;
 
     for (unsigned int pass = 0; pass < effectivePasses && result == NVSDK_NGX_Result_Success; ++pass)
     {
-        if (pass > 0 && DlssNr::Profiles::PassReapplies(cfg, pass) && finalAnswer != nullptr)
+        if (pass > 0 && IsPassReapply(cfg, pass) && finalAnswer != nullptr && lastNetworkInput != nullptr)
         {
-            const unsigned int runCount = DlssNr::Profiles::ReapplyRun(cfg, pass, effectivePasses);
+            const unsigned int runCount = CountReapplyRun(cfg, pass, effectivePasses);
             if (runCount > 0)
             {
                 const float gain = static_cast<float>(runCount) * DlssNr::Profiles::ReapplyGain(cfg);
-                MakeModelWritable(passOutput);
-                if (DispatchReapplyPass(cmdList, passInput, finalAnswer, passOutput, workWidth, workHeight, gain))
+                ID3D12Resource* reapplyTarget = PickNextWritableOutput(lastNetworkInput, finalAnswer);
+                if (reapplyTarget != nullptr)
                 {
-                    finalAnswer = passOutput;
-                    MakeModelReadable(finalAnswer);
-                    if (pass + runCount < effectivePasses)
+                    MakeModelWritable(reapplyTarget);
+                    if (DispatchReapplyPass(cmdList, lastNetworkInput, finalAnswer, reapplyTarget, workWidth, workHeight, gain))
                     {
-                        passInput = finalAnswer;
-                        passOutput = passOutput == g_nr.output ? g_nr.passScratch : g_nr.output;
+                        finalAnswer = reapplyTarget;
+                        MakeModelReadable(finalAnswer);
+                        if (pass + runCount < effectivePasses)
+                        {
+                            passInput = finalAnswer;
+                            passOutput = PickNextWritableOutput(passInput, nullptr);
+                        }
+                        pass += runCount - 1;
+                        continue;
                     }
-                    pass += runCount - 1;
-                    continue;
                 }
             }
         }
 
         void* const passFeature = pass == 0 ? g_nr.feature : g_nr.passFeature[pass];
         const bool passReset = g_nr.reset || (pass > 0 && g_nr.passNeedsReset[pass]);
-        const float passLocalTone = pass == 0 ? cfg.DlssNrLocalTone.value_or_default() : 0.0f;
+        const float passIntensity = ResolvePassIntensity(cfg, pass);
+        const float passStructure = ResolvePassStructure(cfg, pass);
+        const float passLocalTone = ResolvePassTone(cfg, pass);
+        const float passSkin = ResolvePassSkin(cfg, pass);
+        const bool passAutoMask = ResolvePassAutoMask(cfg, pass);
 
-        const unsigned int passPreset =
+        unsigned int passPreset =
             pass == 0 ? (unsigned int) cfg.DlssNrPreset.value_or_default() : (unsigned int) ResolvePassPreset(cfg, pass);
+        if (pass == 0 && g_nr.nativeHostActive && passPreset == 2u)
+            passPreset = DlssNr::Nvfp4::ModelInt8PresetB;
         DlssNr::Nvfp4Bridge::ConfigureForPresets(&passPreset, 1);
         if (!DlssNr::Nvfp4Bridge::BeginPass(passPreset, cmdList))
         {
@@ -2920,6 +3329,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
         NrPassBorrow::BeginEvaluation(evalIdx++);
 
+        lastNetworkInput = passInput;
         MakeModelWritable(passOutput);
         bool borrowed = false;
         if (DlssNr::Nvfp4::UsesNativeHost(passPreset))
@@ -2929,11 +3339,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             hostPass.motion = motionIn;
             hostPass.output = passOutput;
             hostPass.style = ResolvePassStyle(cfg, pass);
-            hostPass.intensity = cfg.DlssNrIntensity.value_or_default();
-            hostPass.structure = cfg.DlssNrLocalStructure.value_or_default();
+            hostPass.intensity = passIntensity;
+            hostPass.structure = passStructure;
             hostPass.tone = passLocalTone;
-            hostPass.skin = cfg.DlssNrSkinStructure.value_or_default();
-            hostPass.autoMask = cfg.DlssNrAutoMask.value_or_default();
+            hostPass.skin = passSkin;
+            hostPass.autoMask = passAutoMask;
             hostPass.mvScaleX = g_nr.guideMvScaleX * mvToWorkX;
             hostPass.mvScaleY = g_nr.guideMvScaleY * mvToWorkY;
             hostPass.reset = passReset;
@@ -2944,13 +3354,25 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
         else
         {
+            DlssNr::ModelSettings evalModel {};
+            evalModel.preset = DlssNr::Nvfp4Bridge::RuntimePresetFor(passPreset);
+            evalModel.requested = passPreset;
+            evalModel.style = (unsigned int) ResolvePassStyle(cfg, pass);
+            evalModel.intensity = passIntensity;
+            evalModel.localStructure = passStructure;
+            evalModel.localTone = passLocalTone;
+            evalModel.skinStructure = passSkin;
+            evalModel.autoMask = passAutoMask;
+            DlssNr::ApplyReadSkinFromModel(evalModel, cfg.DlssNrReadSkinFromModel.value_or_default(), true, false);
+            if (g_nr.capabilityParams != nullptr)
+                DlssNr::SetModelTuning(g_nr.capabilityParams, evalModel);
             result = g_nr.evaluate(
                 cmdList, passFeature, g_nr.capabilityParams, passInput, depthIn, motionIn, passOutput,
                 workWidth, workHeight, evalGuideWidth, evalGuideHeight, g_nr.guideDepthInverted ? 1 : 0,
-                passReset ? 1 : 0, cfg.DlssNrIntensity.value_or_default(),
-                ResolvePassStyle(cfg, pass), cfg.DlssNrLocalStructure.value_or_default(),
-                passLocalTone, cfg.DlssNrSkinStructure.value_or_default(),
-                cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, g_nr.guideMvScaleX * mvToWorkX,
+                passReset ? 1 : 0, passIntensity,
+                ResolvePassStyle(cfg, pass), passStructure,
+                passLocalTone, passSkin,
+                (passAutoMask || evalModel.readSkinFromModel) ? 1 : 0, g_nr.guideMvScaleX * mvToWorkX,
                 g_nr.guideMvScaleY * mvToWorkY);
             const auto borrowOutcome = NrPassBorrow::EndEvaluation();
             borrowed = (borrowOutcome == NrPassBorrow::Outcome::Borrowed);
@@ -2975,7 +3397,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (pass + 1 < effectivePasses)
         {
             passInput = finalAnswer;
-            passOutput = passOutput == g_nr.output ? g_nr.passScratch : g_nr.output;
+            passOutput = PickNextWritableOutput(passInput, nullptr);
         }
     }
 
@@ -3080,12 +3502,28 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         resolveParams.ResidualEdgeGuiding = cfg.DlssNrResidualEdgeGuiding.value_or_default() ? 1u : 0u;
         resolveParams.ResidualEdgeStrength =
             std::clamp(cfg.DlssNrResidualEdgeStrength.value_or_default(), 0.0f, 1.0f);
-        const D3D12_RESOURCE_DESC fadeDepthDesc = depthIn->GetDesc();
-        const uint32_t fadeDepthW = std::min<uint32_t>(evalGuideWidth, static_cast<uint32_t>(fadeDepthDesc.Width));
-        const uint32_t fadeDepthH = std::min<uint32_t>(evalGuideHeight, static_cast<uint32_t>(fadeDepthDesc.Height));
+        const D3D12_RESOURCE_DESC fadeDepthDesc = fullFrameDepth->GetDesc();
+        const uint32_t fadeDepthW = std::min<uint32_t>(fullFrameDepthW, static_cast<uint32_t>(fadeDepthDesc.Width));
+        const uint32_t fadeDepthH = std::min<uint32_t>(fullFrameDepthH, static_cast<uint32_t>(fadeDepthDesc.Height));
         DlssNr::DepthFade::PopulateResolveConstants(cfg, !usedDepthFallback && depth != nullptr,
                                                     g_nr.guideDepthInverted, fadeDepthW, fadeDepthH, resolveParams);
         DlssNr::NativeBlend::PopulateResolveConstants(cfg, resolveParams);
+
+        const float skinStr = cfg.DlssNrSkinStructure.value_or_default();
+        const bool skinOpt = cfg.DlssNrCalibratorSkinOpt.value_or_default() ||
+                             (skinStr >= 0.0f && !g_nr.builtReadSkinFromModel);
+        resolveParams.SkinDetail =
+            skinOpt ? (skinStr >= 0.0f ? std::clamp(0.5f + 0.5f * skinStr, 0.25f, 1.5f) : 0.88f) : 1.0f;
+        resolveParams.SkinColour = skinOpt ? 0.92f : 1.0f;
+        resolveParams.EnvironmentDetail = 1.0f;
+        resolveParams.EnvironmentColour = 1.0f;
+        const bool regionToneActive =
+            skinOpt || fovActive || cfg.DlssNrSpatialCompression.value_or_default() || effectivePasses > 1;
+        const float compressedEdgeDamp =
+            fovActive ? (1.0f - std::clamp(fovEval.effective.contourScale * 0.01f, 0.25f, 1.0f))
+                      : (cfg.DlssNrSpatialCompression.value_or_default() ? 0.30f : 0.0f);
+        DlssNr::Spatial::PopulateFoveationAndRegionConstants(resolveParams, fovEval, /*croppedModel=*/fovActive,
+                                                             regionToneActive, compressedEdgeDamp);
         struct ComposeReport
         {
             bool valid;
@@ -3171,7 +3609,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             resolveParams.TransferStrength = 1.0f;
 
         const bool resolved = DispatchPass(cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal,
-                                           motionIn, exposureTex, resolveTarget, nullptr, depthIn);
+                                           motionIn, exposureTex, resolveTarget, nullptr, fullFrameDepth);
 
         if (resolved && !residualAcrossRr && targetSupportsUav)
         {
@@ -3182,7 +3620,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             { return DispatchPass(cmd, k, px, ans, orig, mot, exp, tgt, resTgt, dep); };
             DlssNr::CompareBridge::ApplyOtherSideIfEnabled(
                 device, cmdList, cfg, resolveParams, modelInput, resolveProxy, resolveOriginal, motionIn, exposureTex,
-                depthIn, target, workWidth, workHeight, width, height, g_nr.guideMvScaleX * mvToWorkX,
+                fullFrameDepth, target, workWidth, workHeight, width, height, g_nr.guideMvScaleX * mvToWorkX,
                 g_nr.guideMvScaleY * mvToWorkY, dispatchResolveLambda, TransitionTarget,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
@@ -3993,7 +4431,7 @@ CalibrationReading Calibration()
     return r;
 }
 
-bool IsRunning() { return g_nr.feature != nullptr && !g_nr.failed; }
+bool IsRunning() { return (g_nr.feature != nullptr || g_nr.nativeHostActive) && !g_nr.failed; }
 
 const char* FailureReason() { return g_nr.failed ? g_nr.reason : ""; }
 
@@ -4050,6 +4488,7 @@ void ReleaseVramNow()
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
     ParkNrFeature(g_nr.feature);
     g_nr.featurePendingSubmission = false;
+    g_nr.nativeHostActive = false;
     for (unsigned int i = 0; i < 10; ++i)
     {
         ParkNrFeature(g_nr.passFeature[i]);
@@ -4058,17 +4497,19 @@ void ReleaseVramNow()
         g_nr.passPendingSubmission[i] = false;
     }
     for (ID3D12Resource** r :
-         { &g_nr.output, &g_nr.passScratch, &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.hdrCopySpare, &g_nr.colorSmall,
-           &g_nr.outputNative, &g_nr.residualEdited, &g_nr.residualHistory[0], &g_nr.residualHistory[1],
-           &g_nr.residualComposed })
+         { &g_nr.output, &g_nr.passScratch, &g_nr.reapplyScratch, &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.hdrCopySpare,
+           &g_nr.colorSmall, &g_nr.outputNative, &g_nr.residualEdited, &g_nr.residualHistory[0],
+           &g_nr.residualHistory[1], &g_nr.residualComposed })
         ParkNrResource(*r);
+    DlssNr::Weights::ReleasePreviousCopies(DlssNr::Nvfp4Bridge::LastDevice(), 0);
     g_nr.width = g_nr.height = g_nr.workWidth = g_nr.workHeight = 0;
+    g_nr.startupSettleFrames = 0;
     g_nr.reset = true;
 }
 
 bool IsVramAllocated()
 {
-    return g_nr.feature != nullptr || g_nr.output != nullptr || g_nr.colorCopy != nullptr;
+    return g_nr.feature != nullptr || g_nr.nativeHostActive || g_nr.output != nullptr || g_nr.colorCopy != nullptr;
 }
 
 float GetAutoFreeRemainingSec()
@@ -4120,9 +4561,12 @@ void Shutdown()
 
     g_nr.feature = nullptr;
     g_nr.featurePendingSubmission = false;
+    g_nr.nativeHostActive = false;
+    g_nr.startupSettleFrames = 0;
     g_nr.lastGameFormat = DXGI_FORMAT_UNKNOWN;
     g_nr.floatFlipSeen = false;
     g_nr.rebuildGuard = {};
+    DlssNr::Weights::ReleasePreviousCopies();
 
     for (unsigned int i = 0; i < 10; ++i)
     {
@@ -4136,9 +4580,10 @@ void Shutdown()
     }
 
     for (ID3D12Resource** res :
-         { &g_nr.output, &g_nr.passScratch, &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.hdrCopySpare, &g_nr.colorSmall,
-           &g_nr.depthSmall, &g_nr.motionSmall, &g_nr.depthConstant, &g_nr.depthUpload, &g_nr.outputNative,
-           &g_nr.residualEdited, &g_nr.residualHistory[0], &g_nr.residualHistory[1], &g_nr.residualComposed })
+         { &g_nr.output, &g_nr.passScratch, &g_nr.reapplyScratch, &g_nr.colorCopy, &g_nr.hdrCopy, &g_nr.hdrCopySpare,
+           &g_nr.colorSmall, &g_nr.depthSmall, &g_nr.motionSmall, &g_nr.depthConstant, &g_nr.depthUpload,
+           &g_nr.outputNative, &g_nr.residualEdited, &g_nr.residualHistory[0], &g_nr.residualHistory[1],
+           &g_nr.residualComposed })
     {
         if (*res != nullptr)
         {

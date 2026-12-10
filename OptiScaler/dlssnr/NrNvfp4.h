@@ -45,9 +45,16 @@ inline constexpr unsigned ModelTwoDouble4k = 21, // NVFP4 2xPass-in-one with its
 inline constexpr unsigned ModelInt8 = 25,       // Model A as INT8 kernels and weights of ours
                           ModelInt8Double = 26, // INT8: one pass with the look of two
                           ModelInt8Alternate = 27, // INT8 Original with its alternate weights
-                          ModelInt8DoubleAlternate = 28; // INT8 2xPass-in-one with its alternate weights
-constexpr bool IsInt8(unsigned preset) { return preset >= ModelInt8 && preset <= ModelInt8DoubleAlternate; }
-constexpr unsigned Int8Set(unsigned preset) { return IsInt8(preset) ? preset - (ModelInt8 - 1) : 0; } // int8/int8_set<n>
+                          ModelInt8DoubleAlternate = 28, // INT8 2xPass-in-one with its alternate weights
+                          ModelInt8PresetB = 29; // Preset B (Model B small network) as INT8 kernels and weights (#454)
+constexpr bool IsInt8PresetB(unsigned preset) { return preset == ModelInt8PresetB; }
+constexpr bool IsInt8(unsigned preset) { return preset >= ModelInt8 && preset <= ModelInt8PresetB; }
+constexpr unsigned Int8Set(unsigned preset)
+{
+    return preset == ModelInt8PresetB                                        ? 1
+           : (preset >= ModelInt8 && preset <= ModelInt8DoubleAlternate)     ? preset - (ModelInt8 - 1)
+                                                                             : 0;
+} // int8/int8_set<n>
 constexpr bool IsPassInOne(unsigned preset)
 {
     return preset == ModelTwoTriple || preset == ModelTwoDouble || preset == ModelTwoDouble4k || preset == ModelTwoTriple4k;
@@ -97,6 +104,7 @@ inline constexpr ModelEntry kModels[] = {
     { ModelInt8Alternate, "INT8 Original - Alternate training" },
     { ModelInt8Double, "INT8 2xPass-in-one" },
     { ModelInt8DoubleAlternate, "INT8 2xPass-in-one - Alternate training" },
+    { ModelInt8PresetB, "INT8 Optimized (Preset B)" },
     { ModelANvfp4, "NVFP4 Original" },
     { ModelTwoDouble4k, "NVFP4 2xPass-in-one" },
     { ModelTwoTriple4k, "NVFP4 3xPass-in-one" },
@@ -143,6 +151,10 @@ void FreeRetired(ID3D12Device* device, unsigned long long ticket);
 // Destroys our kernels, weights and buffers on the device; they load again when a pass next asks. Only once the
 // device's queue has drained and every NR feature created on it is gone, or the device is lost.
 void Release(ID3D12Device* device);
+// Frees previously tried weight record buffers in VRAM that no live host or active list uses (#450).
+void ReleaseUnusedWeights(ID3D12Device* device, unsigned keepFp8Set = 0);
+// True when `assets` carries INT8 Model B files (`int8/modelB/modelB_i8.plan` or `modelB/modelB_i8.plan` + `int8_set<n>` with `blendweight`, #454).
+bool HasInt8PresetB(const std::filesystem::path& assets, unsigned* outSet = nullptr);
 std::string Status();
 
 // INT8 and NVFP4 have one native host per pass: its kernels and weights (shared by every host on the device), its

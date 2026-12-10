@@ -355,7 +355,20 @@ struct VulkanHost::Impl : NrLayer::Context
                  : isFp8    ? "FP8 requires an RTX 30, 40 or 50 series GPU"
                             : "INT8 requires an RTX 30, 40 or 50 series GPU");
         auto folder = assets / (useFourBit ? "host4" : isFp8 ? "fp8" : "int8");
+        const bool isInt8ModelB = Nvfp4::IsInt8PresetB(preset);
+        std::filesystem::path recordsFolder = folder;
         auto set = useFourBit ? Nvfp4::WeightSet(preset) : isFp8 ? Nvfp4::Fp8Set(preset) : Nvfp4::Int8Set(preset);
+        if (isInt8ModelB)
+        {
+            unsigned resolvedSet = 0;
+            if (!Nvfp4::HasInt8PresetB(assets, &resolvedSet))
+                Fail("missing INT8 Preset B files (modelB/modelB_i8.plan and int8_set<n> with blendweight)");
+            set = resolvedSet;
+            std::error_code ec;
+            recordsFolder = std::filesystem::is_regular_file(folder / "modelB" / "modelB_i8.plan", ec)
+                                ? (folder / "modelB")
+                                : (assets / "modelB");
+        }
         const NrFourBitPlan::Driver driver { Module, Function, nullptr, nullptr, Submit };
         if (useFourBit)
         {
@@ -381,12 +394,13 @@ struct VulkanHost::Impl : NrLayer::Context
                 !NrFfnV2::SetComplete(weights, &missing))
                 Fail("missing NVFP4 weights: " + missing);
         }
-        plan = ReadPlan<Launch>(folder / (useFourBit || isFp8 ? "modelA_fp8.plan" : "modelA_i8.plan"));
+        plan = ReadPlan<Launch>(isInt8ModelB ? (recordsFolder / "modelB_i8.plan")
+                                             : (folder / (useFourBit || isFp8 ? "modelA_fp8.plan" : "modelA_i8.plan")));
         for (auto& op : plan.launches)
             if (op.layout == "any" || op.layout == "3109")
                 order.push_back(&op);
         std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->idx < b->idx; });
-        if (order.size() != kSlots)
+        if (isInt8ModelB ? order.empty() : (order.size() != kSlots))
             Fail("incomplete Vulkan model plan");
         ArenaLayout layout;
         layout.Build(geometry, plan, order);
@@ -395,22 +409,23 @@ struct VulkanHost::Impl : NrLayer::Context
         if (!useFourBit)
         {
             auto stem = (isFp8 ? "fp8_set" : "int8_set") + std::to_string(set);
-            auto file = folder / (stem + ".bin");
+            auto file = recordsFolder / (stem + ".bin");
             auto blob = ReadAll(file);
-            index.Read(folder / (stem + ".txt"), file, blob);
+            index.Read(recordsFolder / (stem + ".txt"), file, blob);
             records = AllocateStaged(index.blendAt + 4608);
             memset(records.mapped, 0, size_t(index.blendAt + 4608));
             memcpy(records.mapped, blob.data(), blob.size());
-            memcpy(static_cast<char*>(records.mapped) + index.blendAt, &kBlendWeight, 2);
+            memcpy(static_cast<char*>(records.mapped) + index.blendAt, &index.blendWeight, 2);
         }
         Choices choices;
         ReadFolder(folder, code, choices);
         std::map<std::string, NVDX_ObjectHandle> loaded;
-        int block = 0, expected = kFirst;
+        int block = 0, expected = kFirst, prevIdx = kFirst - 1;
         for (auto* op : order)
         {
-            if (op->idx != expected++)
+            if (isInt8ModelB ? (op->idx <= prevIdx) : (op->idx != expected++))
                 Fail("missing or duplicate model launch");
+            prevIdx = op->idx;
             auto [grid, threads] = Grid(op->name, geometry, op->sx, op->sy);
             auto& p = op->dispatch;
             p.gridDim = { grid.x, grid.y, grid.z };

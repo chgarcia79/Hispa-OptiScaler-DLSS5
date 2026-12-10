@@ -332,14 +332,24 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_Shutdown()
 
     // Dx11Contexts.clear();
 
+    ID3D11Device* deviceToStop = D3D11Device;
     D3D11Device = nullptr;
     State::Instance().currentFeature = nullptr;
 
-    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx11Inited() &&
-        NVNGXProxy::D3D11_Shutdown() != nullptr)
+    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx11Inited())
     {
-        auto result = NVNGXProxy::D3D11_Shutdown()();
-        NVNGXProxy::SetDx11Inited(false);
+        if (NVNGXProxy::D3D11_Shutdown() != nullptr)
+        {
+            auto result = NVNGXProxy::D3D11_Shutdown()();
+            (void) result;
+            NVNGXProxy::SetDx11Inited(false);
+        }
+        else if (NVNGXProxy::D3D11_Shutdown1() != nullptr)
+        {
+            auto result = NgxDriverShutdown::Call(NVNGXProxy::D3D11_Shutdown1(), deviceToStop);
+            (void) result;
+            NVNGXProxy::SetDx11Inited(false);
+        }
     }
 
     // Unhooking and cleaning stuff causing issues during shutdown.
@@ -361,7 +371,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_Shutdown1(ID3D11Device* InDevice)
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx11Inited() &&
         NVNGXProxy::D3D11_Shutdown1() != nullptr)
     {
-        auto result = NVNGXProxy::D3D11_Shutdown1()(InDevice);
+        auto result = NgxDriverShutdown::Call(NVNGXProxy::D3D11_Shutdown1(), InDevice ? InDevice : D3D11Device);
+        (void) result;
         NVNGXProxy::SetDx11Inited(false);
     }
 
