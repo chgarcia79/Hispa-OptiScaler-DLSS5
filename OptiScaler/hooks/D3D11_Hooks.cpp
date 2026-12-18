@@ -358,7 +358,30 @@ static HRESULT hkD3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIVE
         }
     }
 
-    if (pSwapChainDesc != nullptr && pSwapChainDesc->BufferDesc.Height == 2 && pSwapChainDesc->BufferDesc.Width == 2)
+    DXGI_SWAP_CHAIN_DESC resolvedDesc {};
+    bool overlaySized = false;
+    if (pSwapChainDesc != nullptr)
+    {
+        resolvedDesc = *pSwapChainDesc;
+        if (resolvedDesc.BufferDesc.Width == 0 && resolvedDesc.BufferDesc.Height == 0 &&
+            resolvedDesc.OutputWindow != nullptr)
+        {
+            RECT rect {};
+            if (GetClientRect(resolvedDesc.OutputWindow, &rect))
+            {
+                const LONG w = rect.right - rect.left;
+                const LONG h = rect.bottom - rect.top;
+                if (w >= 100 && h >= 100)
+                {
+                    resolvedDesc.BufferDesc.Width = static_cast<UINT>(w);
+                    resolvedDesc.BufferDesc.Height = static_cast<UINT>(h);
+                }
+            }
+        }
+        overlaySized = resolvedDesc.BufferDesc.Height < 100 || resolvedDesc.BufferDesc.Width < 100;
+    }
+
+    if (overlaySized)
     {
         LOG_WARN("Overlay call!");
 

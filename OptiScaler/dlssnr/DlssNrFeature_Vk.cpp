@@ -14,9 +14,13 @@
 #include <Util.h>
 #include <NVNGX_Parameter.h>
 
+#include <shaders/dlssnr/DlssNr_AnamorphicResolve.h>
 #include <shaders/dlssnr/DlssNr_Common.h>
+#include <shaders/dlssnr/DlssNr_Foveation3Zone.h>
 #include <shaders/dlssnr/DlssNr_Vk.h>
 #include <shaders/output_scaling/OS_Vk.h>
+#include "DlssNr_DynamicGovernor.h"
+#include "DlssNr_SubrectRoi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -699,9 +703,13 @@ void EvaluateAfterUpscaleVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* para
     // reduced path below never runs, so the default is byte-for-byte what it was.
     // Above 1 the model supersamples (up to 2x): the proxy is enlarged, the model runs above native,
     // and superDown averages the answer back. Vulkan matches the D3D12 cap.
-    const float workScale = std::clamp(cfg.DlssNrWorkingScale.value_or_default(), 0.25f, 2.0f);
-    const uint32_t workWidth = (uint32_t) (width * workScale + 0.5f);
-    const uint32_t workHeight = (uint32_t) (height * workScale + 0.5f);
+    const float baseWorkScale = std::clamp(cfg.DlssNrWorkingScale.value_or_default(), 0.25f, 2.0f);
+    const float workScale = cfg.DlssNrGovernorEnabled.value_or_default()
+                                ? DlssNr::DynamicGovernor::GetSnapshot().currentScale
+                                : baseWorkScale;
+    const auto anaPlan = DlssNr::AnamorphicResolve::Evaluate(cfg, width, height, workScale, true);
+    const uint32_t workWidth = anaPlan.anamorphicEnabled ? anaPlan.workW : (uint32_t) (width * workScale + 0.5f);
+    const uint32_t workHeight = anaPlan.anamorphicEnabled ? anaPlan.workH : (uint32_t) (height * workScale + 0.5f);
     const bool reduced = workWidth != width || workHeight != height;
 
     g_vk.instance = instance;
@@ -1314,6 +1322,24 @@ void EvaluateAfterUpscaleVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* para
                 g_vk.dynamicReason = e.what();
                 Fail(g_vk.dynamicReason.c_str());
                 return;
+            }
+        }
+
+        if (g_vk.capabilityParams != nullptr)
+        {
+            const auto vkFov = DlssNr::Foveation3Zone::EvaluateConfig(cfg, width, height, false);
+            if (!vkFov.shouldBypass && cfg.DlssNrHardwareSubrectRoiEnabled.value_or_default())
+            {
+                const auto roi = DlssNr::SubrectRoi::ComputeFromOuterNorm(
+                    vkFov.activeOuterRect.left, vkFov.activeOuterRect.top,
+                    vkFov.activeOuterRect.right, vkFov.activeOuterRect.bottom, workWidth, workHeight);
+                DlssNr::SubrectRoi::ApplyToNgxParameters(g_vk.capabilityParams, roi, workWidth, workHeight,
+                                                         guideWidth, guideHeight, guideWidth, guideHeight);
+            }
+            else
+            {
+                DlssNr::SubrectRoi::RestoreFullSubrects(g_vk.capabilityParams, workWidth, workHeight,
+                                                        guideWidth, guideHeight, guideWidth, guideHeight);
             }
         }
 

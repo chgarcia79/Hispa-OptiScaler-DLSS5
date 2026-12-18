@@ -693,6 +693,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\dlssnr\DlssNr_Guides.h" />
     <ClInclude Include="dlssnr\DlssNr_MenuNvfp4Section.h" />
     <ClInclude Include="dlssnr\DlssNr_MenuFoveation3ZoneSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuPerPassScalingSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuAnamorphicResolveSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuDynamicGovernorSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuDirectSrSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_DynamicGovernor.h" />
+    <ClInclude Include="dlssnr\DlssNr_SubrectRoi.h" />
+    <ClInclude Include="dlssnr\DlssNr_DirectSrEnlarger.h" />
     <ClInclude Include="dlssnr\DlssNr_MenuWeightsCompareSection.h" />
     <ClInclude Include="dlssnr\DlssNr_MenuPresetsCalibrateSection.h" />
     <ClInclude Include="menu\Menu_DlssgControlsSection.h" />
@@ -701,6 +708,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_MenuDiagnosticsSection.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Spatial.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Foveation3Zone.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_AnamorphicResolve.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_PassBorrowBridge.h" />
     <ClInclude Include="shaders\dlssnr\precompile\dlssnr_reapply_Shader.h" />
     <ClInclude Include="shaders\dlssnr\precompile\dlssnr_reapply_Shader_Vk.h" />

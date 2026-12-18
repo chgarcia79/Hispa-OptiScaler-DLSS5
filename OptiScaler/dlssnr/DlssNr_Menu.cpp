@@ -13,6 +13,10 @@
 #include "DlssNr_MenuStabilitySection.h"
 #include "DlssNr_MenuNvfp4Section.h"
 #include "DlssNr_MenuFoveation3ZoneSection.h"
+#include "DlssNr_MenuPerPassScalingSection.h"
+#include "DlssNr_MenuAnamorphicResolveSection.h"
+#include "DlssNr_MenuDynamicGovernorSection.h"
+#include "DlssNr_MenuDirectSrSection.h"
 #include "DlssNr_MenuWeightsCompareSection.h"
 #include "DlssNr_MenuPresetsCalibrateSection.h"
 #include "DlssNr_MenuPassShortcutsSection.h"
@@ -1343,6 +1347,10 @@ void RenderMenu(Config* config, float menuResScale)
             config->DlssNrPreSR.value_or_default() || stRef.dlssNrRunBeforeSR.load(std::memory_order_relaxed);
 
         RenderFoveation3ZoneSection(config, fovOutW, fovOutH, fovBeforeSR, true);
+        RenderPerPassScalingSection(config, HelpMarker);
+        RenderAnamorphicResolveSection(config, HelpMarker);
+        RenderDynamicGovernorSection(config, HelpMarker);
+        RenderDirectSrSection(config, HelpMarker);
         RenderDev9StabilitySection(config, HelpMarker);
         RenderDev10DepthFadeSection(config, HelpMarker);
         RenderWeightsCompareSection(config, HelpMarker);

@@ -502,6 +502,44 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrFoveationOffsetY.set_from_config(readFloat("DlssNr", "FoveationOffsetY"));
             if (auto fsz = readInt("DlssNr", "FoveationShowZones"); fsz.has_value())
                 DlssNrFoveationShowZones.set_from_config(std::clamp(fsz.value(), 0, 2));
+            DlssNrHardwareSubrectRoiEnabled.set_from_config(readBool("DlssNr", "HardwareSubrectRoi"));
+            if (auto fpl = readInt("DlssNr", "FoveationPlacement"); fpl.has_value())
+                DlssNrFoveationPlacement.set_from_config(std::clamp(fpl.value(), 0, 2));
+            DlssNrAnamorphicEnabled.set_from_config(readBool("DlssNr", "AnamorphicScaling"));
+            if (auto sx = readFloat("DlssNr", "AnamorphicScaleX"); sx.has_value())
+                DlssNrScaleX.set_from_config(std::clamp(sx.value(), 0.34f, 2.00f));
+            if (auto sy = readFloat("DlssNr", "AnamorphicScaleY"); sy.has_value())
+                DlssNrScaleY.set_from_config(std::clamp(sy.value(), 0.34f, 2.00f));
+            DlssNrLockAspectRatio.set_from_config(readBool("DlssNr", "AnamorphicLockRatio"));
+            DlssNrInPlaceResolveEnabled.set_from_config(readBool("DlssNr", "InPlaceResolve"));
+            DlssNrDepthSilhouetteEnabled.set_from_config(readBool("DlssNr", "DepthSilhouettePreservation"));
+            if (auto dss = readFloat("DlssNr", "DepthSilhouetteStrength"); dss.has_value())
+                DlssNrDepthSilhouetteStrength.set_from_config(std::clamp(dss.value(), 0.0f, 1.0f));
+            if (auto det = readFloat("DlssNr", "DepthEdgeThreshold"); det.has_value())
+                DlssNrDepthEdgeThreshold.set_from_config(std::clamp(det.value(), 0.001f, 0.050f));
+            DlssNrGovernorEnabled.set_from_config(readBool("DlssNr", "DynamicGovernorEnabled"));
+            DlssNrGovernorFgAware.set_from_config(readBool("DlssNr", "DynamicGovernorFgAware"));
+            if (auto gtf = readFloat("DlssNr", "DynamicGovernorTargetFps"); gtf.has_value())
+                DlssNrGovernorTargetFps.set_from_config(std::clamp(gtf.value(), 30.0f, 240.0f));
+            if (auto gmin = readFloat("DlssNr", "DynamicGovernorMinScale"); gmin.has_value())
+                DlssNrGovernorMinScale.set_from_config(std::clamp(gmin.value(), 0.34f, 1.00f));
+            if (auto gmax = readFloat("DlssNr", "DynamicGovernorMaxScale"); gmax.has_value())
+                DlssNrGovernorMaxScale.set_from_config(std::clamp(gmax.value(), 0.50f, 2.00f));
+            if (auto gst = readFloat("DlssNr", "DynamicGovernorStep"); gst.has_value())
+                DlssNrGovernorStep.set_from_config(std::clamp(gst.value(), 0.01f, 0.15f));
+            if (auto gdh = readFloat("DlssNr", "DynamicGovernorDropHoldSec"); gdh.has_value())
+                DlssNrGovernorDropHoldSec.set_from_config(std::clamp(gdh.value(), 0.2f, 5.0f));
+            if (auto gch = readFloat("DlssNr", "DynamicGovernorClimbHoldSec"); gch.has_value())
+                DlssNrGovernorClimbHoldSec.set_from_config(std::clamp(gch.value(), 0.5f, 10.0f));
+            if (auto sm = readInt("DlssNr", "SuperiorMode"); sm.has_value())
+                DlssNrSuperiorMode.set_from_config(std::clamp(sm.value(), 0, 2));
+            DlssNrSuperiorJitter.set_from_config(readBool("DlssNr", "SuperiorJitter"));
+            if (auto sdp = readInt("DlssNr", "SuperiorDirectSrPerf"); sdp.has_value())
+                DlssNrSuperiorDirectSrPerf.set_from_config(std::clamp(sdp.value(), 0, 3));
+            if (auto sds = readFloat("DlssNr", "SuperiorDirectSrSharpness"); sds.has_value())
+                DlssNrSuperiorDirectSrSharpness.set_from_config(std::clamp(sds.value(), 0.0f, 1.0f));
+            if (auto snd = readFloat("DlssNr", "SuperiorNativeDetail"); snd.has_value())
+                DlssNrSuperiorNativeDetail.set_from_config(std::clamp(snd.value(), 0.0f, 1.0f));
             DlssNrSpatialCompression.set_from_config(readBool("DlssNr", "SpatialCompression"));
             DlssNrSpatialCenterX.set_from_config(readFloat("DlssNr", "SpatialCenterX"));
             DlssNrSpatialCenterY.set_from_config(readFloat("DlssNr", "SpatialCenterY"));
@@ -529,6 +567,12 @@ bool Config::Reload(std::filesystem::path iniPath)
                 p.borrowBelow.set_from_config(readBool("DlssNr", std::format("Pass{}BorrowBelow", n)));
                 p.borrowLevel.set_from_config(readUInt("DlssNr", std::format("Pass{}BorrowLevel", n)));
                 p.workingScale.set_from_config(readFloat("DlssNr", std::format("Pass{}WorkingScale", n)));
+                if (auto pds = readEnum<Scaler>("DlssNr", std::format("Pass{}ScalingDownscaler", n)))
+                    p.scalingDownscaler.set_from_config(*pds);
+                else
+                    p.scalingDownscaler.reset();
+                p.transfer.set_from_config(readUInt("DlssNr", std::format("Pass{}Transfer", n)));
+                p.privateUpscaler.set_from_config(readInt("DlssNr", std::format("Pass{}PrivateUpscaler", n)));
                 p.intensity.set_from_config(readFloat("DlssNr", std::format("Pass{}Intensity", n)));
                 p.structure.set_from_config(readFloat("DlssNr", std::format("Pass{}LocalStructure", n)));
                 p.tone.set_from_config(readFloat("DlssNr", std::format("Pass{}LocalTone", n)));
@@ -1700,6 +1744,29 @@ bool Config::SaveIni()
     ini.SetValue("DlssNr", "FoveationOffsetX", GetFloatValue(Instance()->DlssNrFoveationOffsetX.value_for_config()).c_str());
     ini.SetValue("DlssNr", "FoveationOffsetY", GetFloatValue(Instance()->DlssNrFoveationOffsetY.value_for_config()).c_str());
     ini.SetValue("DlssNr", "FoveationShowZones", GetIntValue(Instance()->DlssNrFoveationShowZones.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "HardwareSubrectRoi", GetBoolValue(Instance()->DlssNrHardwareSubrectRoiEnabled.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "FoveationPlacement", GetIntValue(Instance()->DlssNrFoveationPlacement.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "AnamorphicScaling", GetBoolValue(Instance()->DlssNrAnamorphicEnabled.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "AnamorphicScaleX", GetFloatValue(Instance()->DlssNrScaleX.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "AnamorphicScaleY", GetFloatValue(Instance()->DlssNrScaleY.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "AnamorphicLockRatio", GetBoolValue(Instance()->DlssNrLockAspectRatio.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "InPlaceResolve", GetBoolValue(Instance()->DlssNrInPlaceResolveEnabled.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DepthSilhouettePreservation", GetBoolValue(Instance()->DlssNrDepthSilhouetteEnabled.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DepthSilhouetteStrength", GetFloatValue(Instance()->DlssNrDepthSilhouetteStrength.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DepthEdgeThreshold", GetFloatValue(Instance()->DlssNrDepthEdgeThreshold.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorEnabled", GetBoolValue(Instance()->DlssNrGovernorEnabled.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorFgAware", GetBoolValue(Instance()->DlssNrGovernorFgAware.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorTargetFps", GetFloatValue(Instance()->DlssNrGovernorTargetFps.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorMinScale", GetFloatValue(Instance()->DlssNrGovernorMinScale.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorMaxScale", GetFloatValue(Instance()->DlssNrGovernorMaxScale.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorStep", GetFloatValue(Instance()->DlssNrGovernorStep.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorDropHoldSec", GetFloatValue(Instance()->DlssNrGovernorDropHoldSec.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "DynamicGovernorClimbHoldSec", GetFloatValue(Instance()->DlssNrGovernorClimbHoldSec.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "SuperiorMode", GetIntValue(Instance()->DlssNrSuperiorMode.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "SuperiorJitter", GetBoolValue(Instance()->DlssNrSuperiorJitter.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "SuperiorDirectSrPerf", GetIntValue(Instance()->DlssNrSuperiorDirectSrPerf.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "SuperiorDirectSrSharpness", GetFloatValue(Instance()->DlssNrSuperiorDirectSrSharpness.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "SuperiorNativeDetail", GetFloatValue(Instance()->DlssNrSuperiorNativeDetail.value_for_config()).c_str());
     if (Instance()->DlssNrPass2Reapply.has_value())
         Instance()->DlssNrPassOverrides[0].reapply = Instance()->DlssNrPass2Reapply.value();
     else if (Instance()->DlssNrPassOverrides[0].reapply.has_value())
@@ -1717,6 +1784,9 @@ bool Config::SaveIni()
         ini.SetValue("DlssNr", std::format("Pass{}BorrowBelow", n).c_str(), GetBoolValue(p.borrowBelow.value_for_config()).c_str());
         ini.SetValue("DlssNr", std::format("Pass{}BorrowLevel", n).c_str(), GetIntValue(p.borrowLevel.value_for_config()).c_str());
         ini.SetValue("DlssNr", std::format("Pass{}WorkingScale", n).c_str(), GetFloatValue(p.workingScale.value_for_config()).c_str());
+        ini.SetValue("DlssNr", std::format("Pass{}ScalingDownscaler", n).c_str(), GetIntValue(p.scalingDownscaler.value_for_config()).c_str());
+        ini.SetValue("DlssNr", std::format("Pass{}Transfer", n).c_str(), GetIntValue(p.transfer.value_for_config()).c_str());
+        ini.SetValue("DlssNr", std::format("Pass{}PrivateUpscaler", n).c_str(), GetIntValue(p.privateUpscaler.value_for_config()).c_str());
         ini.SetValue("DlssNr", std::format("Pass{}Intensity", n).c_str(), GetFloatValue(p.intensity.value_for_config()).c_str());
         ini.SetValue("DlssNr", std::format("Pass{}LocalStructure", n).c_str(), GetFloatValue(p.structure.value_for_config()).c_str());
         ini.SetValue("DlssNr", std::format("Pass{}LocalTone", n).c_str(), GetFloatValue(p.tone.value_for_config()).c_str());

@@ -245,10 +245,34 @@
     <ClInclude Include="dlssnr\DlssNr_MenuFoveation3ZoneSection.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_MenuPerPassScalingSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_MenuAnamorphicResolveSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_MenuDynamicGovernorSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_MenuDirectSrSection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_DynamicGovernor.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_SubrectRoi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_DirectSrEnlarger.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_Spatial.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_Foveation3Zone.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_AnamorphicResolve.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_PassBorrowBridge.h">

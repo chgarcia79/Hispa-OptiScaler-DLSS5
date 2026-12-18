@@ -67,13 +67,47 @@ template <class Visitor> void Visit(Config& c, Visitor&& v)
     v("WhitePointScale", c.DlssNrWhitePointScale);
     v("WhitePointSource", c.DlssNrWhitePointSource);
     v("WhitePointTrim", c.DlssNrWhitePointTrim);
+    // 3-Zone Foveation, Hardware NGX Subrect ROI, Anamorphic X/Y, Dynamic FPS Governor, and Direct DLSS SR.
+    v("Foveation3Zone", c.DlssNrFoveation3Zone);
+    v("FoveationPreset", c.DlssNrFoveationPreset);
+    v("FoveationAutoAspect", c.DlssNrFoveationAutoAspect);
+    v("FoveationCenterX", c.DlssNrFoveationCenterX);
+    v("FoveationCenterY", c.DlssNrFoveationCenterY);
+    v("FoveationContourX", c.DlssNrFoveationContourX);
+    v("FoveationContourY", c.DlssNrFoveationContourY);
+    v("FoveationContourScale", c.DlssNrFoveationContourScale);
+    v("FoveationEdgeFade", c.DlssNrFoveationEdgeFade);
+    v("FoveationOffsetX", c.DlssNrFoveationOffsetX);
+    v("FoveationOffsetY", c.DlssNrFoveationOffsetY);
+    v("HardwareSubrectRoi", c.DlssNrHardwareSubrectRoiEnabled);
+    v("FoveationPlacement", c.DlssNrFoveationPlacement);
+    v("AnamorphicScaling", c.DlssNrAnamorphicEnabled);
+    v("AnamorphicScaleX", c.DlssNrScaleX);
+    v("AnamorphicScaleY", c.DlssNrScaleY);
+    v("AnamorphicLockRatio", c.DlssNrLockAspectRatio);
+    v("InPlaceResolve", c.DlssNrInPlaceResolveEnabled);
+    v("DepthSilhouettePreservation", c.DlssNrDepthSilhouetteEnabled);
+    v("DepthSilhouetteStrength", c.DlssNrDepthSilhouetteStrength);
+    v("DepthEdgeThreshold", c.DlssNrDepthEdgeThreshold);
+    v("DynamicGovernorEnabled", c.DlssNrGovernorEnabled);
+    v("DynamicGovernorFgAware", c.DlssNrGovernorFgAware);
+    v("DynamicGovernorTargetFps", c.DlssNrGovernorTargetFps);
+    v("DynamicGovernorMinScale", c.DlssNrGovernorMinScale);
+    v("DynamicGovernorMaxScale", c.DlssNrGovernorMaxScale);
+    v("DynamicGovernorStep", c.DlssNrGovernorStep);
+    v("DynamicGovernorDropHoldSec", c.DlssNrGovernorDropHoldSec);
+    v("DynamicGovernorClimbHoldSec", c.DlssNrGovernorClimbHoldSec);
+    v("SuperiorMode", c.DlssNrSuperiorMode);
+    v("SuperiorJitter", c.DlssNrSuperiorJitter);
+    v("SuperiorDirectSrPerf", c.DlssNrSuperiorDirectSrPerf);
+    v("SuperiorDirectSrSharpness", c.DlssNrSuperiorDirectSrSharpness);
+    v("SuperiorNativeDetail", c.DlssNrSuperiorNativeDetail);
     // Passes 2..30: what each sets apart from pass 1.
     for (unsigned i = 0; i < std::size(c.DlssNrPassOverrides); ++i)
     {
         auto& pass = c.DlssNrPassOverrides[i];
         const auto key = [&](const char* field) { return std::format("Pass{}{}", i + 2, field); };
-        if (i < 2)
-            v(key("Preset"), pass.preset);
+        v(key("Preset"), pass.preset);
         v(key("Style"), pass.style);
         v(key("Intensity"), pass.intensity);
         v(key("LocalStructure"), pass.structure);

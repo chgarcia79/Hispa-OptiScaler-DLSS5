@@ -1,6 +1,6 @@
 #pragma once
 
-// 3-Zone Dual Foveation working-grid math for DLSS 5 Neural Rendering (Post-SR).
+// 3-Zone Dual Foveation working-grid math for DLSS 5 Neural Rendering (Pre-SR & Post-SR).
 // Per axis: Center% + Contour% + EdgeOff% = 100% (Center% >= 10%, Contour% <= 100% - Center%).
 
 #include <algorithm>
@@ -16,7 +16,7 @@ inline constexpr float kBaseAspect16x9 = 16.0f / 9.0f;
 
 enum class Preset : int { Custom = 0, Balanced = 1, Racing = 2, Aggressive = 3 };
 enum class ShowZonesMode : int { Off = 0, WhileOsdOpen = 1, Always = 2 };
-enum class BypassReason : uint8_t { None = 0, Disabled, PreSrActive, SavingUnder5Percent };
+enum class BypassReason : uint8_t { None = 0, Disabled, PreSrActive, PostSrDisabled, SavingUnder5Percent };
 
 struct Rect
 {
@@ -29,7 +29,7 @@ struct Rect
 struct Settings
 {
     bool enabled = false, autoAspect = true;
-    int preset = 0, showZones = 0;
+    int preset = 0, showZones = 0, placement = 0; // placement: 0=Auto Pre&Post-SR, 1=Post-SR Only, 2=Pre-SR Only
     float centerX = 50.0f, centerY = 50.0f;
     float contourX = 25.0f, contourY = 25.0f;
     float contourScale = 50.0f, edgeFade = 10.0f;
@@ -37,8 +37,8 @@ struct Settings
 
     bool operator==(const Settings& o) const
     {
-        return enabled == o.enabled && preset == o.preset && autoAspect == o.autoAspect && centerX == o.centerX &&
-               centerY == o.centerY && contourX == o.contourX && contourY == o.contourY &&
+        return enabled == o.enabled && preset == o.preset && autoAspect == o.autoAspect && placement == o.placement &&
+               centerX == o.centerX && centerY == o.centerY && contourX == o.contourX && contourY == o.contourY &&
                contourScale == o.contourScale && edgeFade == o.edgeFade && offsetX == o.offsetX &&
                offsetY == o.offsetY && showZones == o.showZones;
     }
@@ -67,6 +67,7 @@ inline Settings EnforceInvariants(Settings s)
 {
     s.preset = std::clamp(s.preset, 0, 3);
     s.showZones = std::clamp(s.showZones, 0, 2);
+    s.placement = std::clamp(s.placement, 0, 2);
     s.centerX = std::clamp(FiniteOr(s.centerX, 50.0f), kMinCenterPct, 100.0f);
     s.centerY = std::clamp(FiniteOr(s.centerY, 50.0f), kMinCenterPct, 100.0f);
     s.contourX = std::clamp(FiniteOr(s.contourX, 25.0f), 0.0f, 100.0f - s.centerX);
@@ -115,6 +116,8 @@ template <class ConfigLike> Settings ReadSettings(const ConfigLike& cfg)
     s.edgeFade = cfg.DlssNrFoveationEdgeFade.value_or_default();
     s.offsetX = cfg.DlssNrFoveationOffsetX.value_or_default(); s.offsetY = cfg.DlssNrFoveationOffsetY.value_or_default();
     s.showZones = static_cast<int>(cfg.DlssNrFoveationShowZones.value_or_default());
+    if constexpr (requires { cfg.DlssNrFoveationPlacement; })
+        s.placement = static_cast<int>(cfg.DlssNrFoveationPlacement.value_or_default());
     return EnforceInvariants(s);
 }
 
@@ -176,7 +179,10 @@ inline Evaluation Evaluate(const Settings& raw, uint32_t outW, uint32_t outH, bo
     e.speedupFactor = 1.0f / (std::max)(0.05f, e.activePixelRatio);
     e.workingW = outW > 0u ? (std::max)(16u, static_cast<uint32_t>(std::lround(outW * std::clamp((s.centerX + s.contourX * cs) * 0.01f, 0.10f, 1.0f)))) : 0u;
     e.workingH = outH > 0u ? (std::max)(16u, static_cast<uint32_t>(std::lround(outH * std::clamp((s.centerY + s.contourY * cs) * 0.01f, 0.10f, 1.0f)))) : 0u;
-    e.bypassReason = !s.enabled ? BypassReason::Disabled : runBeforeSR ? BypassReason::PreSrActive : (e.savedPercent < kMinSavingPct) ? BypassReason::SavingUnder5Percent : BypassReason::None;
+    const bool stageBlocked = (runBeforeSR && s.placement == 1) || (!runBeforeSR && s.placement == 2);
+    e.bypassReason = !s.enabled ? BypassReason::Disabled
+                                : stageBlocked ? (runBeforeSR ? BypassReason::PreSrActive : BypassReason::PostSrDisabled)
+                                : (e.savedPercent < kMinSavingPct) ? BypassReason::SavingUnder5Percent : BypassReason::None;
     e.shouldBypass = (e.bypassReason != BypassReason::None);
     return e;
 }

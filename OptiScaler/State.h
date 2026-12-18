@@ -184,6 +184,17 @@ class State
     std::atomic<uint32_t> dlssNrActiveOutputWidth { 0 };
     std::atomic<uint32_t> dlssNrActiveOutputHeight { 0 };
     std::atomic<bool> dlssNrRunBeforeSR { false };
+    std::atomic<float> dlssNrEffectiveScaleX { 1.0f };
+    std::atomic<float> dlssNrEffectiveScaleY { 1.0f };
+    std::atomic<float> dlssNrInPlaceSavedVramMb { 0.0f };
+    std::atomic<bool> dlssNrInPlaceActive { false };
+    std::atomic<float> dlssNrGovernorCurrentScale { 1.0f };
+    std::atomic<float> dlssNrGovernorMeasuredFps { 0.0f };
+    std::atomic<float> dlssNrGovernorHoldProgress { 0.0f };
+    std::atomic<int> dlssNrGovernorState { 0 }; // 0=Off, 1=Stable, 2=Dropping, 3=Climbing
+    std::atomic<uint32_t> dlssNrSubrectRoiWidth { 0 };
+    std::atomic<uint32_t> dlssNrSubrectRoiHeight { 0 };
+    std::atomic<float> dlssNrSubrectSavedPct { 0.0f };
 
     // optis dlls
     HMODULE optiSlInterposer = nullptr;

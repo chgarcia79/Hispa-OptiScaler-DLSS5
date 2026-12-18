@@ -370,8 +370,19 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
             currentFeature->TickFrozenCheck();
 
-        // Draw overlay
-        MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
+        // Draw overlay (skip 0x0 or collapsed D3D11 overlay/minimized client windows - PR #60)
+        bool skipZeroOverlayRect = false;
+        if (isD3D11 && hWnd != nullptr && !isUWP)
+        {
+            RECT clientRect {};
+            if (GetClientRect(hWnd, &clientRect) &&
+                ((clientRect.right - clientRect.left) <= 0 || (clientRect.bottom - clientRect.top) <= 0))
+            {
+                skipZeroOverlayRect = true;
+            }
+        }
+        if (!skipZeroOverlayRect)
+            MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
 
 #ifdef LOW_LATENCY_INPUTS
         if (State::Instance().activeFgOutput == FGOutput::FSRFG)

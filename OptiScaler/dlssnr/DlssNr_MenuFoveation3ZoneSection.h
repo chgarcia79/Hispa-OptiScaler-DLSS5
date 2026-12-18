@@ -3,6 +3,7 @@
 // ImGui OSD section and background draw-list guide overlay for 3-Zone Dual Foveation (DLSS 5 NR).
 
 #include "../shaders/dlssnr/DlssNr_Foveation3Zone.h"
+#include <State.h>
 #include <imgui/imgui.h>
 
 #include <algorithm>
@@ -83,8 +84,9 @@ void DrawZoneGuideBoxesOverlay(const ConfigLike* cfg, uint32_t outW, uint32_t ou
         DrawZoneGuideBoxesOverlay(Foveation3Zone::EvaluateConfig(*cfg, outW, outH, runBeforeSR), showZones, menuIsOpen);
 }
 
-template <class ConfigLike>
-void RenderFoveation3ZoneSection(ConfigLike* cfg, uint32_t outW, uint32_t outH, bool runBeforeSR, bool menuIsOpen)
+template <class ConfigLike, typename HelpFn = void (*)(const char*)>
+void RenderFoveation3ZoneSection(ConfigLike* cfg, uint32_t outW, uint32_t outH, bool runBeforeSR, bool menuIsOpen,
+                                 HelpFn /*helpMarker*/ = nullptr)
 {
     if (!cfg)
         return;
@@ -94,12 +96,6 @@ void RenderFoveation3ZoneSection(ConfigLike* cfg, uint32_t outW, uint32_t outH, 
         return;
 
     ImGui::PushID("DlssNrFov3Zone");
-    if (runBeforeSR)
-    {
-        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.20f, 1.0f),
-                           "Notice: Pre-SR placement is active. 3-Zone Foveation runs Post-SR only (bypassed).");
-    }
-
     bool enabled = cfg->DlssNrFoveation3Zone.value_or_default();
     if (ImGui::Checkbox("Enable 3-Zone Dual Foveation", &enabled))
         cfg->DlssNrFoveation3Zone = enabled;
@@ -113,6 +109,15 @@ void RenderFoveation3ZoneSection(ConfigLike* cfg, uint32_t outW, uint32_t outH, 
         if (curPreset != 0)
             Foveation3Zone::ApplyPresetToConfig(*cfg, static_cast<Foveation3Zone::Preset>(curPreset), outW, outH);
     }
+
+    bool hwSubrect = cfg->DlssNrHardwareSubrectRoiEnabled.value_or_default();
+    if (ImGui::Checkbox("Hardware NGX Subrect ROI Crop", &hwSubrect))
+        cfg->DlssNrHardwareSubrectRoiEnabled = hwSubrect;
+
+    static const char* kPlacements[] = { "Auto (Pre-SR & Post-SR)", "Post-SR Only", "Pre-SR Only" };
+    int placement = std::clamp(static_cast<int>(cfg->DlssNrFoveationPlacement.value_or_default()), 0, 2);
+    if (ImGui::Combo("Placement", &placement, kPlacements, IM_ARRAYSIZE(kPlacements)))
+        cfg->DlssNrFoveationPlacement = placement;
 
     static const char* kPresets[] = { "Custom", "Balanced", "Racing (Sky Crop)", "Aggressive" };
     int preset = std::clamp(static_cast<int>(cfg->DlssNrFoveationPreset.value_or_default()), 0, 3);
@@ -139,19 +144,16 @@ void RenderFoveation3ZoneSection(ConfigLike* cfg, uint32_t outW, uint32_t outH, 
         if (edited) { targetField = val; cfg->DlssNrFoveationPreset = 0; onChanged(val); }
     };
 
+    auto clampAxis = [](float c, float& contour, auto& contourOpt, float& off, auto& offOpt) {
+        if (contour > 100.0f - c) { contour = 100.0f - c; contourOpt = contour; }
+        const float m = Foveation3Zone::MaxOffsetPercent(c);
+        if (std::abs(off) > m) { off = std::clamp(off, -m, m); offOpt = off; }
+    };
     ImGui::BeginDisabled(!enabled);
     coupledSlider("Center X (%)", "Reset##fov_cx", cur.centerX, 10.0f, 100.0f, 50.0f, cfg->DlssNrFoveationCenterX,
-                  [&](float c) {
-                      if (cur.contourX > 100.0f - c) { cur.contourX = 100.0f - c; cfg->DlssNrFoveationContourX = cur.contourX; }
-                      const float m = Foveation3Zone::MaxOffsetPercent(c);
-                      if (std::abs(cur.offsetX) > m) { cur.offsetX = std::clamp(cur.offsetX, -m, m); cfg->DlssNrFoveationOffsetX = cur.offsetX; }
-                  });
+                  [&](float c) { clampAxis(c, cur.contourX, cfg->DlssNrFoveationContourX, cur.offsetX, cfg->DlssNrFoveationOffsetX); });
     coupledSlider("Center Y (%)", "Reset##fov_cy", cur.centerY, 10.0f, 100.0f, 50.0f, cfg->DlssNrFoveationCenterY,
-                  [&](float c) {
-                      if (cur.contourY > 100.0f - c) { cur.contourY = 100.0f - c; cfg->DlssNrFoveationContourY = cur.contourY; }
-                      const float m = Foveation3Zone::MaxOffsetPercent(c);
-                      if (std::abs(cur.offsetY) > m) { cur.offsetY = std::clamp(cur.offsetY, -m, m); cfg->DlssNrFoveationOffsetY = cur.offsetY; }
-                  });
+                  [&](float c) { clampAxis(c, cur.contourY, cfg->DlssNrFoveationContourY, cur.offsetY, cfg->DlssNrFoveationOffsetY); });
     coupledSlider("Contour X (%)", "Reset##fov_kx", cur.contourX, 0.0f, 100.0f - cur.centerX, 25.0f, cfg->DlssNrFoveationContourX, [](float) {});
     coupledSlider("Contour Y (%)", "Reset##fov_ky", cur.contourY, 0.0f, 100.0f - cur.centerY, 25.0f, cfg->DlssNrFoveationContourY, [](float) {});
     coupledSlider("Contour Scale (%)", "Reset##fov_cs", cur.contourScale, 25.0f, 100.0f, 50.0f, cfg->DlssNrFoveationContourScale, [](float) {});
@@ -167,6 +169,15 @@ void RenderFoveation3ZoneSection(ConfigLike* cfg, uint32_t outW, uint32_t outH, 
     std::snprintf(overlayText, sizeof(overlayText), "NR Pixel Load: %.1f%% | Saving: %.1f%% (%.1fx)",
                   eval.activePixelRatio * 100.0f, eval.savedPercent, eval.speedupFactor);
     ImGui::ProgressBar(eval.activePixelRatio, ImVec2(-1.0f, 0.0f), overlayText);
+
+    const auto& st = State::Instance();
+    const float subSaved = std::clamp(st.dlssNrSubrectSavedPct.load(std::memory_order_relaxed), 0.0f, 100.0f);
+    const uint32_t subW = st.dlssNrSubrectRoiWidth.load(std::memory_order_relaxed);
+    const uint32_t subH = st.dlssNrSubrectRoiHeight.load(std::memory_order_relaxed);
+    char subOverlay[96];
+    std::snprintf(subOverlay, sizeof(subOverlay), "NGX Subrect Tensor Crop: -%.1f%% (%ux%u)", subSaved, subW, subH);
+    ImGui::ProgressBar(subSaved * 0.01f, ImVec2(-1.0f, 0.0f), subOverlay);
+
     ImGui::TextDisabled("Aspect %.2f:1 | Edge OFF: %.0f%% W / %.0f%% H%s", eval.aspect, eval.edgeOffX, eval.edgeOffY,
                         eval.shouldBypass ? " | Status: Bypassed" : " | Status: Active");
 

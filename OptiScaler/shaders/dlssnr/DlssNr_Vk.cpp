@@ -1,8 +1,11 @@
 #include "pch.h"
 
 #include "DlssNr_Vk.h"
+#include "DlssNr_AnamorphicResolve.h"
 #include "DlssNr_Foveation3Zone.h"
 #include "DlssNr_Spatial.h"
+#include <dlssnr/DlssNr_DynamicGovernor.h>
+#include <dlssnr/DlssNr_SubrectRoi.h>
 
 #include <Config.h>
 #include <State.h>
@@ -10,6 +13,7 @@
 #include "precompile/DlssNr_Shader_Vk.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #ifdef min
@@ -269,11 +273,50 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InCon
     if (uploadConstants.Mode == DlssNrMode_Resolve)
     {
         const Config& cfg = *Config::Instance();
-        State::Instance().dlssNrActiveOutputWidth.store(uploadConstants.Width, std::memory_order_relaxed);
-        State::Instance().dlssNrActiveOutputHeight.store(uploadConstants.Height, std::memory_order_relaxed);
-        State::Instance().dlssNrRunBeforeSR.store(false, std::memory_order_relaxed);
+        auto& appState = State::Instance();
+        appState.dlssNrActiveOutputWidth.store(uploadConstants.Width, std::memory_order_relaxed);
+        appState.dlssNrActiveOutputHeight.store(uploadConstants.Height, std::memory_order_relaxed);
+        appState.dlssNrRunBeforeSR.store(false, std::memory_order_relaxed);
+
+        static std::chrono::steady_clock::time_point s_lastVkGovTime {};
+        const auto vkNow = std::chrono::steady_clock::now();
+        double vkDeltaSec = 0.0;
+        if (s_lastVkGovTime != std::chrono::steady_clock::time_point {})
+            vkDeltaSec = std::chrono::duration<double>(vkNow - s_lastVkGovTime).count();
+        s_lastVkGovTime = vkNow;
+
+        float activeFgMult = 1.0f;
+        if (appState.activeFgOutput != FGOutput::NoFG)
+        {
+            int interpCount = appState.dlssgDetectedInterpolationCount;
+            if (interpCount <= 0 && cfg.FGDLSSGInterpolationCount.has_value())
+                interpCount = cfg.FGDLSSGInterpolationCount.value();
+            else if (interpCount <= 0 && cfg.FGXeFGInterpolationCount.has_value())
+                interpCount = cfg.FGXeFGInterpolationCount.value();
+            activeFgMult = (interpCount >= 1) ? static_cast<float>(interpCount + 1) : 2.0f;
+        }
+
+        const float baseScale = std::clamp(cfg.DlssNrWorkingScale.value_or_default(), 0.25f, 2.0f);
+        const float govScale = DlssNr::DynamicGovernor::Tick(cfg, vkDeltaSec, baseScale, activeFgMult);
+        DlssNr::DynamicGovernor::PublishTelemetry(appState, DlssNr::DynamicGovernor::GetSnapshot());
+
+        const auto anaPlan =
+            DlssNr::AnamorphicResolve::Evaluate(cfg, uploadConstants.Width, uploadConstants.Height, govScale, true);
+        DlssNr::AnamorphicResolve::PublishTelemetry(appState, anaPlan);
 
         const auto fovEval = DlssNr::Foveation3Zone::EvaluateConfig(cfg, uploadConstants.Width, uploadConstants.Height, false);
+        if (!fovEval.shouldBypass && cfg.DlssNrHardwareSubrectRoiEnabled.value_or_default())
+        {
+            const auto roi = DlssNr::SubrectRoi::ComputeFromOuterNorm(
+                fovEval.activeOuterRect.left, fovEval.activeOuterRect.top,
+                fovEval.activeOuterRect.right, fovEval.activeOuterRect.bottom,
+                uploadConstants.Width, uploadConstants.Height);
+            DlssNr::SubrectRoi::PublishTelemetry(appState, roi);
+        }
+        else
+        {
+            DlssNr::SubrectRoi::PublishTelemetry(appState, DlssNr::SubrectRoi::RoiRect {});
+        }
         const float skinStr = cfg.DlssNrSkinStructure.value_or_default();
         const bool skinOpt = cfg.DlssNrCalibratorSkinOpt.value_or_default() || skinStr >= 0.0f;
         uploadConstants.SkinDetail = skinOpt ? (skinStr >= 0.0f ? std::clamp(0.5f + 0.5f * skinStr, 0.25f, 1.5f) : 0.88f) : 1.0f;

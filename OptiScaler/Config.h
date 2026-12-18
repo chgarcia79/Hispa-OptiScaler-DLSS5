@@ -590,6 +590,32 @@ class Config
     CustomOptional<float> DlssNrFoveationOffsetX { 0.0f };
     CustomOptional<float> DlssNrFoveationOffsetY { 0.0f };
     CustomOptional<int> DlssNrFoveationShowZones { 0 };
+    CustomOptional<bool> DlssNrHardwareSubrectRoiEnabled { true };
+    CustomOptional<int> DlssNrFoveationPlacement { 0 };
+
+    CustomOptional<bool> DlssNrAnamorphicEnabled { false };
+    CustomOptional<float> DlssNrScaleX { 1.00f };
+    CustomOptional<float> DlssNrScaleY { 1.00f };
+    CustomOptional<bool> DlssNrLockAspectRatio { false };
+    CustomOptional<bool> DlssNrInPlaceResolveEnabled { true };
+    CustomOptional<bool> DlssNrDepthSilhouetteEnabled { true };
+    CustomOptional<float> DlssNrDepthSilhouetteStrength { 0.65f };
+    CustomOptional<float> DlssNrDepthEdgeThreshold { 0.008f };
+
+    CustomOptional<bool> DlssNrGovernorEnabled { false };
+    CustomOptional<bool> DlssNrGovernorFgAware { true };
+    CustomOptional<float> DlssNrGovernorTargetFps { 95.0f };
+    CustomOptional<float> DlssNrGovernorMinScale { 0.55f };
+    CustomOptional<float> DlssNrGovernorMaxScale { 1.00f };
+    CustomOptional<float> DlssNrGovernorStep { 0.05f };
+    CustomOptional<float> DlssNrGovernorDropHoldSec { 1.0f };
+    CustomOptional<float> DlssNrGovernorClimbHoldSec { 3.0f };
+
+    CustomOptional<int> DlssNrSuperiorMode { 1 };
+    CustomOptional<bool> DlssNrSuperiorJitter { true };
+    CustomOptional<int> DlssNrSuperiorDirectSrPerf { 1 };
+    CustomOptional<float> DlssNrSuperiorDirectSrSharpness { 0.65f };
+    CustomOptional<float> DlssNrSuperiorNativeDetail { 0.25f };
 
     CustomOptional<bool> DlssNrSpatialCompression { false };
     CustomOptional<float> DlssNrSpatialCenterX { 80.0f };

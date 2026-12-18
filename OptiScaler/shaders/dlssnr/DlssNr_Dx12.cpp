@@ -39,10 +39,14 @@
 #include "DlssNr_Nvfp4Bridge.h"
 #include "DlssNr_CompareModelBridge.h"
 #include "DlssNr_PassBorrowBridge.h"
+#include "DlssNr_AnamorphicResolve.h"
 #include "DlssNr_Foveation3Zone.h"
 #include "DlssNr_Spatial.h"
+#include <dlssnr/DlssNr_DirectSrEnlarger.h>
+#include <dlssnr/DlssNr_DynamicGovernor.h>
 #include <dlssnr/DlssNr_ModelParameters.h>
 #include <dlssnr/DlssNr_NativeBlend.h>
+#include <dlssnr/DlssNr_SubrectRoi.h>
 #include <dlssnr/DlssNr_Weights.h>
 #include "precompile/DlssNr_Shader.h"
 #include "precompile/dlssnr_image_adjust_Shader.h"
@@ -1237,6 +1241,153 @@ void Barrier(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, D3D12_RESO
     DlssNr::MipSubresource::BarrierSubresource0(cmdList, res, from, to);
 }
 
+struct DirectSrRuntime
+{
+    ID3D12Device* device = nullptr;
+    NVSDK_NGX_Parameter* params = nullptr;
+    NVSDK_NGX_Handle* handle = nullptr;
+    ID3D12Resource* upscaledOutput = nullptr;
+    uint32_t inW = 0;
+    uint32_t inH = 0;
+    uint32_t outW = 0;
+    uint32_t outH = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    int perfQuality = -1;
+    bool depthInverted = false;
+    bool needsReset = true;
+    bool sessionFailed = false;
+    uint64_t createDispatch = 0;
+
+    void Release(bool parkResource)
+    {
+        if (!State::Instance().isShuttingDown && NVNGXProxy::IsDx12Inited())
+        {
+            if (handle != nullptr && NVNGXProxy::D3D12_ReleaseFeature() != nullptr)
+                NVNGXProxy::D3D12_ReleaseFeature()(handle);
+            if (params != nullptr && NVNGXProxy::D3D12_DestroyParameters() != nullptr)
+                NVNGXProxy::D3D12_DestroyParameters()(params);
+        }
+        handle = nullptr;
+        params = nullptr;
+        if (upscaledOutput != nullptr)
+        {
+            if (parkResource)
+                ParkNrResource(upscaledOutput);
+            else
+            {
+                upscaledOutput->Release();
+                upscaledOutput = nullptr;
+            }
+        }
+        inW = inH = outW = outH = 0;
+        format = DXGI_FORMAT_UNKNOWN;
+        perfQuality = -1;
+        needsReset = true;
+    }
+
+    ID3D12Resource* Evaluate(ID3D12Device* dev, ID3D12GraphicsCommandList* cmdList,
+                             const DlssNr::DirectSrEnlarger::Evaluation& eval, ID3D12Resource* srcColor,
+                             ID3D12Resource* depthRes, ID3D12Resource* motionRes, uint32_t wIn, uint32_t hIn,
+                             uint32_t wOut, uint32_t hOut, DXGI_FORMAT outFmt, bool depthInv, float mvScaleX,
+                             float mvScaleY, float preExposure, bool forceReset, uint64_t dispatchIdx)
+    {
+        if (sessionFailed || dev == nullptr || cmdList == nullptr || srcColor == nullptr || depthRes == nullptr ||
+            motionRes == nullptr || cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+            return nullptr;
+
+        if (!NVNGXProxy::InitDx12(dev) || NVNGXProxy::D3D12_AllocateParameters() == nullptr ||
+            NVNGXProxy::D3D12_DestroyParameters() == nullptr || NVNGXProxy::D3D12_CreateFeature() == nullptr ||
+            NVNGXProxy::D3D12_EvaluateFeature() == nullptr || NVNGXProxy::D3D12_ReleaseFeature() == nullptr)
+            return nullptr;
+
+        if (device != dev || handle == nullptr || params == nullptr || upscaledOutput == nullptr || inW != wIn ||
+            inH != hIn || outW != wOut || outH != hOut || format != outFmt ||
+            perfQuality != eval.ngxPerfQualityValue || depthInverted != depthInv)
+        {
+            Release(device == dev);
+            device = dev;
+            upscaledOutput = CreateScratch(dev, outFmt, wOut, hOut);
+            if (upscaledOutput == nullptr)
+                return nullptr;
+
+            if (NVNGXProxy::D3D12_AllocateParameters()(&params) != NVSDK_NGX_Result_Success || params == nullptr)
+            {
+                params = nullptr;
+                Release(true);
+                return nullptr;
+            }
+
+            params->Set(NVSDK_NGX_Parameter_Width, wIn);
+            params->Set(NVSDK_NGX_Parameter_Height, hIn);
+            params->Set(NVSDK_NGX_Parameter_OutWidth, wOut);
+            params->Set(NVSDK_NGX_Parameter_OutHeight, hOut);
+            params->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
+            params->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+            params->Set(NVSDK_NGX_Parameter_PerfQualityValue, eval.ngxPerfQualityValue);
+            const unsigned int createFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+                                             NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+                                             NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+                                             (depthInv ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
+            params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, createFlags);
+
+            const NVSDK_NGX_Result cr =
+                NVNGXProxy::D3D12_CreateFeature()(cmdList, NVSDK_NGX_Feature_SuperSampling, params, &handle);
+            if (cr != NVSDK_NGX_Result_Success || handle == nullptr)
+            {
+                LOG_WARN("DLSS-NR Direct DLSS SR: CreateFeature failed (0x{:X}), falling back to spatial resolve",
+                         (uint32_t) cr);
+                sessionFailed = true;
+                Release(true);
+                return nullptr;
+            }
+
+            inW = wIn;
+            inH = hIn;
+            outW = wOut;
+            outH = hOut;
+            format = outFmt;
+            perfQuality = eval.ngxPerfQualityValue;
+            depthInverted = depthInv;
+            needsReset = true;
+            createDispatch = dispatchIdx;
+            LOG_INFO("DLSS-NR Direct DLSS SR: created private SuperSampling context {}x{} -> {}x{} (perf={})", wIn,
+                     hIn, wOut, hOut, eval.ngxPerfQualityValue);
+            return nullptr;
+        }
+
+        if (dispatchIdx == createDispatch)
+            return nullptr;
+
+        params->Set(NVSDK_NGX_Parameter_Color, srcColor);
+        params->Set(NVSDK_NGX_Parameter_Output, upscaledOutput);
+        params->Set(NVSDK_NGX_Parameter_Depth, depthRes);
+        params->Set(NVSDK_NGX_Parameter_MotionVectors, motionRes);
+        params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, wIn);
+        params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, hIn);
+        params->Set(NVSDK_NGX_Parameter_Reset, (forceReset || needsReset) ? 1 : 0);
+        params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, eval.jitterEnabled ? -eval.jitterX : 0.0f);
+        params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, eval.jitterEnabled ? -eval.jitterY : 0.0f);
+        params->Set(NVSDK_NGX_Parameter_MV_Scale_X, mvScaleX);
+        params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, mvScaleY);
+        params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, preExposure > 1e-6f ? preExposure : 1.0f);
+        params->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0f);
+        params->Set(NVSDK_NGX_Parameter_Sharpness, eval.sharpness);
+
+        if (NVNGXProxy::D3D12_EvaluateFeature()(cmdList, handle, params, nullptr) != NVSDK_NGX_Result_Success)
+        {
+            needsReset = true;
+            return nullptr;
+        }
+
+        needsReset = false;
+        Barrier(cmdList, upscaledOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        return upscaledOutput;
+    }
+};
+
+DirectSrRuntime g_directSr;
+
 // A typeless resource cannot be viewed, and NGX builds its own views with nothing to tell it which
 // format to use. Depth is very often declared typeless, so the typed member of the same family is
 // substituted; CopyResource accepts that as a destination for the typeless original.
@@ -2228,10 +2379,39 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         workScale = 1.0f;
     workScale = workScale < 0.25f ? 0.25f : (workScale > 2.0f ? 2.0f : workScale);
 
-    State::Instance().dlssNrActiveOutputWidth.store(width, std::memory_order_relaxed);
-    State::Instance().dlssNrActiveOutputHeight.store(height, std::memory_order_relaxed);
-    State::Instance().dlssNrRunBeforeSR.store(frame.BeforeUpscale, std::memory_order_relaxed);
+    static std::chrono::steady_clock::time_point s_lastGovFrameTime {};
+    const auto govNow = std::chrono::steady_clock::now();
+    double govDeltaSec = 0.0;
+    if (s_lastGovFrameTime != std::chrono::steady_clock::time_point {})
+        govDeltaSec = std::chrono::duration<double>(govNow - s_lastGovFrameTime).count();
+    s_lastGovFrameTime = govNow;
+
+    auto& appState = State::Instance();
+    float activeFgMult = 1.0f;
+    if (appState.activeFgOutput != FGOutput::NoFG)
+    {
+        int interpCount = appState.dlssgDetectedInterpolationCount;
+        if (interpCount <= 0 && cfg.FGDLSSGInterpolationCount.has_value())
+            interpCount = cfg.FGDLSSGInterpolationCount.value();
+        else if (interpCount <= 0 && cfg.FGXeFGInterpolationCount.has_value())
+            interpCount = cfg.FGXeFGInterpolationCount.value();
+        activeFgMult = (interpCount >= 1) ? static_cast<float>(interpCount + 1) : 2.0f;
+    }
+    workScale = DlssNr::DynamicGovernor::Tick(cfg, govDeltaSec, workScale, activeFgMult);
+    DlssNr::DynamicGovernor::PublishTelemetry(appState, DlssNr::DynamicGovernor::GetSnapshot());
+
+    appState.dlssNrActiveOutputWidth.store(width, std::memory_order_relaxed);
+    appState.dlssNrActiveOutputHeight.store(height, std::memory_order_relaxed);
+    appState.dlssNrRunBeforeSR.store(frame.BeforeUpscale, std::memory_order_relaxed);
     ++g_nr.dispatchCounter;
+
+    const bool useInPlaceUav = targetSupportsUav && cfg.DlssNrInPlaceResolveEnabled.value_or_default();
+    const uint32_t targetBpp =
+        (desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT || desc.Format == DXGI_FORMAT_R32G32B32A32_TYPELESS) ? 16u
+        : (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ? 8u
+                                                                                                              : 4u;
+    auto anaPlan =
+        DlssNr::AnamorphicResolve::Evaluate(cfg, width, height, workScale, useInPlaceUav && !residualAcrossRr, targetBpp);
 
     const auto EnsureSeparateOutputPassthrough = [&]()
     {
@@ -2255,17 +2435,32 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     const auto fovEval = DlssNr::Foveation3Zone::EvaluateConfig(cfg, width, height, frame.BeforeUpscale);
     const bool fovActive = !fovEval.shouldBypass && fovEval.workingW > 0 && fovEval.workingH > 0;
+    const bool hwSubrectEnabled = cfg.DlssNrHardwareSubrectRoiEnabled.value_or_default();
+    const bool fovTensorCrop = fovActive && hwSubrectEnabled;
     const auto spatialLayout = DlssNr::Spatial::MapFoveation3ZoneLayout(fovEval, width, height, workScale);
-    if (fovActive)
+    if (fovTensorCrop)
         workScale = (std::min)(workScale, 1.0f);
 
+    const double effScaleX = anaPlan.anamorphicEnabled ? (double) anaPlan.scaleX : (double) workScale;
+    const double effScaleY = anaPlan.anamorphicEnabled ? (double) anaPlan.scaleY : (double) workScale;
     const unsigned int workWidth =
-        fovActive ? (std::min)(width, DlssNr::Spatial::EvenExtent(fovEval.workingW, (double) workScale))
-                  : (unsigned int) (width * workScale + 0.5f);
+        fovTensorCrop ? (std::min)(width, DlssNr::Spatial::EvenExtent(fovEval.workingW, (std::min)(effScaleX, 1.0)))
+                      : (anaPlan.anamorphicEnabled ? anaPlan.workW : (unsigned int) (width * workScale + 0.5f));
     const unsigned int workHeight =
-        fovActive ? (std::min)(height, DlssNr::Spatial::EvenExtent(fovEval.workingH, (double) workScale))
-                  : (unsigned int) (height * workScale + 0.5f);
-    const bool reduced = fovActive || workWidth != width || workHeight != height;
+        fovTensorCrop ? (std::min)(height, DlssNr::Spatial::EvenExtent(fovEval.workingH, (std::min)(effScaleY, 1.0)))
+                      : (anaPlan.anamorphicEnabled ? anaPlan.workH : (unsigned int) (height * workScale + 0.5f));
+    if (width > 0u && height > 0u)
+    {
+        anaPlan.workW = workWidth;
+        anaPlan.workH = workHeight;
+        anaPlan.mvScaleFactorX = static_cast<float>(workWidth) / static_cast<float>(width);
+        anaPlan.mvScaleFactorY = static_cast<float>(workHeight) / static_cast<float>(height);
+        anaPlan.isScaled = (workWidth != width || workHeight != height);
+    }
+    DlssNr::AnamorphicResolve::PublishTelemetry(appState, anaPlan);
+
+    const bool isSupersampling = (workScale > 1.0f || workWidth > width || workHeight > height);
+    const bool reduced = fovTensorCrop || workWidth != width || workHeight != height;
     const unsigned int configuredPasses = std::clamp(cfg.DlssNrPasses.value_or_default(), 1u, 10u);
     const bool proxyBackend = cfg.DlssNrUseProxy.value_or_default();
     const unsigned int requestedPasses = proxyBackend ? 1u : configuredPasses;
@@ -2415,7 +2610,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         g_nr.workHeight = workHeight;
     }
 
-    const DXGI_FORMAT hdrCopyFormat = (targetSupportsUav || residualAcrossRr) ? colourFormat : desc.Format;
+    const DXGI_FORMAT hdrCopyFormat = (useInPlaceUav || residualAcrossRr) ? colourFormat : desc.Format;
     KeepExactFormat(g_nr.hdrCopy, g_nr.hdrCopySpare, hdrCopyFormat);
     if (g_nr.hdrCopy == nullptr)
         g_nr.hdrCopy = CreateScratch(device, hdrCopyFormat, width, height);
@@ -2465,7 +2660,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (reduced && g_nr.colorSmall == nullptr)
         g_nr.colorSmall = CreateScratch(device, colourFormat, workWidth, workHeight);
 
-    if (workScale > 1.0f && g_nr.outputNative == nullptr)
+    if (isSupersampling && g_nr.outputNative == nullptr)
         g_nr.outputNative = CreateScratch(device, colourFormat, width, height);
     if (g_nr.meter == nullptr)
     {
@@ -2915,7 +3110,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     DispatchPass(cmdList, encodeParams, target, nullptr, nullptr, nullptr, exposureTex,
                         g_nr.colorCopy, g_nr.hdrCopy);
 
-    if (targetSupportsUav && !residualAcrossRr)
+    if (useInPlaceUav && !residualAcrossRr)
         TransitionTarget(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     Barrier(cmdList, g_nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2929,7 +3124,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     {
         bool built = false;
 
-        if (workScale > 1.0f)
+        if (isSupersampling)
         {
             const Scaler nrScaler = cfg.DlssNrScalingDownscaler.value_or_default();
             if (g_nr.nrScaler != nrScaler)
@@ -2954,7 +3149,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
         if (!built)
         {
-            if (workScale > 1.0f)
+            if (isSupersampling)
             {
                 static bool warnedSuper = false;
                 if (!warnedSuper)
@@ -2968,7 +3163,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             down.Mode = DlssNrMode_Downsample;
             down.Width = workWidth;
             down.Height = workHeight;
-            if (fovActive)
+            if (fovTensorCrop)
                 DlssNr::Spatial::PopulateFoveationAndRegionConstants(down, fovEval, /*croppedModel=*/true, false, 0.0f);
             DispatchPass(cmdList, down, modelInput, nullptr, nullptr, nullptr, nullptr,
                                 g_nr.colorSmall, nullptr);
@@ -3064,7 +3259,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     const unsigned int fullFrameDepthH = guideHeight;
 
     bool matchedGuides = false;
-    if (fovActive || (reduced && workWidth < width && cfg.DlssNrMatchGuides.value_or_default()))
+    if (fovTensorCrop || (reduced && (workWidth < width || workHeight < height) && cfg.DlssNrMatchGuides.value_or_default()))
     {
         if (g_nr.depthSmall == nullptr)
             g_nr.depthSmall = CreateScratch(device, DXGI_FORMAT_R32_FLOAT, workWidth, workHeight);
@@ -3076,7 +3271,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             resize.Mode = DlssNrResidualMode_ResampleGuide;
             resize.Width = workWidth;
             resize.Height = workHeight;
-            if (fovActive)
+            if (fovTensorCrop)
             {
                 resize.ResidualMotionBaseX =
                     (uint32_t) std::clamp((long) std::lround(fovEval.activeOuterRect.left * guideWidth), 0l,
@@ -3133,9 +3328,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
           guideWidth, guideHeight, width, height, frame.RenderSubrectWidth, frame.RenderSubrectHeight,
           frame.OutputWidth, frame.OutputHeight });
     const float fovScaleInvX =
-        (fovActive && matchedGuides) ? (1.0f / (std::max)(0.10f, spatialLayout.workBounds.right - spatialLayout.workBounds.left)) : 1.0f;
+        (fovTensorCrop && matchedGuides) ? (1.0f / (std::max)(0.10f, spatialLayout.workBounds.right - spatialLayout.workBounds.left)) : 1.0f;
     const float fovScaleInvY =
-        (fovActive && matchedGuides) ? (1.0f / (std::max)(0.10f, spatialLayout.workBounds.bottom - spatialLayout.workBounds.top)) : 1.0f;
+        (fovTensorCrop && matchedGuides) ? (1.0f / (std::max)(0.10f, spatialLayout.workBounds.bottom - spatialLayout.workBounds.top)) : 1.0f;
     const float mvToWorkX = motionScale.x * fovScaleInvX;
     const float mvToWorkY = motionScale.y * fovScaleInvY;
     if (g_nr.loggedMotionReference != motionScale.referenceW ||
@@ -3156,6 +3351,22 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
 
     SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
+
+    if (fovActive && hwSubrectEnabled)
+    {
+        const auto subrectRoi = DlssNr::SubrectRoi::ComputeFromOuterNorm(
+            fovEval.activeOuterRect.left, fovEval.activeOuterRect.top,
+            fovEval.activeOuterRect.right, fovEval.activeOuterRect.bottom, width, height);
+        DlssNr::SubrectRoi::ApplyToNgxParameters(g_nr.capabilityParams, subrectRoi, workWidth, workHeight,
+                                                 evalGuideWidth, evalGuideHeight, evalGuideWidth, evalGuideHeight);
+        DlssNr::SubrectRoi::PublishTelemetry(appState, subrectRoi);
+    }
+    else
+    {
+        DlssNr::SubrectRoi::RestoreFullSubrects(g_nr.capabilityParams, workWidth, workHeight,
+                                                evalGuideWidth, evalGuideHeight, evalGuideWidth, evalGuideHeight);
+        DlssNr::SubrectRoi::PublishTelemetry(appState, DlssNr::SubrectRoi::RoiRect {});
+    }
 
     if (cfg.DlssNrUseProxy.value_or_default())
     {
@@ -3502,6 +3713,17 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         resolveParams.ResidualEdgeGuiding = cfg.DlssNrResidualEdgeGuiding.value_or_default() ? 1u : 0u;
         resolveParams.ResidualEdgeStrength =
             std::clamp(cfg.DlssNrResidualEdgeStrength.value_or_default(), 0.0f, 1.0f);
+        if (anaPlan.depthSilhouetteEnabled && anaPlan.IsScalingActive() && !usedDepthFallback && depth != nullptr)
+        {
+            const float silWeight = DlssNr::AnamorphicResolve::ComputeBilateralDepthWeight(
+                1.0f, 1.0f + anaPlan.depthEdgeThreshold * 2.0f, anaPlan.depthEdgeThreshold,
+                anaPlan.depthSilhouetteStrength);
+            resolveParams.ResidualEdgeGuiding = 1u;
+            resolveParams.ResidualEdgeStrength =
+                std::clamp((std::max)(resolveParams.ResidualEdgeStrength * 0.5f,
+                                      anaPlan.depthSilhouetteStrength * (2.0f - silWeight)),
+                           0.0f, 1.0f);
+        }
         const D3D12_RESOURCE_DESC fadeDepthDesc = fullFrameDepth->GetDesc();
         const uint32_t fadeDepthW = std::min<uint32_t>(fullFrameDepthW, static_cast<uint32_t>(fadeDepthDesc.Width));
         const uint32_t fadeDepthH = std::min<uint32_t>(fullFrameDepthH, static_cast<uint32_t>(fadeDepthDesc.Height));
@@ -3522,7 +3744,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         const float compressedEdgeDamp =
             fovActive ? (1.0f - std::clamp(fovEval.effective.contourScale * 0.01f, 0.25f, 1.0f))
                       : (cfg.DlssNrSpatialCompression.value_or_default() ? 0.30f : 0.0f);
-        DlssNr::Spatial::PopulateFoveationAndRegionConstants(resolveParams, fovEval, /*croppedModel=*/fovActive,
+        DlssNr::Spatial::PopulateFoveationAndRegionConstants(resolveParams, fovEval, /*croppedModel=*/fovTensorCrop,
                                                              regionToneActive, compressedEdgeDamp);
         struct ComposeReport
         {
@@ -3574,7 +3796,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
 
         bool superDownOk = false;
-        if (workScale > 1.0f && g_nr.superDown != nullptr && g_nr.outputNative != nullptr &&
+        if (isSupersampling && g_nr.superDown != nullptr && g_nr.outputNative != nullptr &&
             g_nr.superDown->Dispatch(cmdList, finalAnswer, g_nr.outputNative))
         {
             Barrier(cmdList, g_nr.outputNative, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -3582,20 +3804,49 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             superDownOk = true;
         }
 
-        ID3D12Resource* resolveProxy = superDownOk ? g_nr.colorCopy : modelInput;
-        ID3D12Resource* resolveAnswer = superDownOk ? g_nr.outputNative : finalAnswer;
+        const auto directSrEval = DlssNr::DirectSrEnlarger::Evaluate(
+            cfg, workWidth, workHeight, width, height, static_cast<uint64_t>(g_nr.dispatchCounter));
+        ID3D12Resource* directSrOut = nullptr;
+        if (!superDownOk && !fovTensorCrop && !frame.BeforeUpscale && directSrEval.useDirectDlssSr)
+        {
+            directSrOut = g_directSr.Evaluate(
+                device, cmdList, directSrEval, finalAnswer, depthIn, motionIn, workWidth, workHeight, width, height,
+                colourFormat, g_nr.guideDepthInverted, g_nr.guideMvScaleX * mvToWorkX, g_nr.guideMvScaleY * mvToWorkY,
+                frame.PreExposure, g_nr.reset || frame.Reset, static_cast<uint64_t>(g_nr.dispatchCounter));
+        }
+        else if (directSrEval.mode != DlssNr::DirectSrEnlarger::Mode::DirectDlssSr && g_directSr.handle != nullptr)
+        {
+            g_directSr.Release(true);
+        }
+
+        if (directSrEval.needsEnlargement)
+        {
+            if (directSrEval.mode == DlssNr::DirectSrEnlarger::Mode::Off)
+            {
+                resolveParams.ResidualEdgeGuiding = 0u;
+            }
+            else if (directSrOut != nullptr || directSrEval.mode == DlssNr::DirectSrEnlarger::Mode::BicubicBilateral)
+            {
+                const float detailGain = (0.85f + 0.30f * directSrEval.sharpness) * (1.0f - 0.30f * directSrEval.nativeDetail);
+                resolveParams.TransferStrength = std::clamp(resolveParams.TransferStrength * detailGain, 0.0f, 2.0f);
+            }
+        }
+
+        const bool nativeEnlarged = superDownOk || (directSrOut != nullptr);
+        ID3D12Resource* resolveProxy = nativeEnlarged ? g_nr.colorCopy : modelInput;
+        ID3D12Resource* resolveAnswer = superDownOk ? g_nr.outputNative : (directSrOut != nullptr ? directSrOut : finalAnswer);
 
         ID3D12Resource* resolveOriginal =
-            residualAcrossRr ? g_nr.hdrCopy : (targetSupportsUav ? g_nr.hdrCopy : target);
+            residualAcrossRr ? g_nr.hdrCopy : (useInPlaceUav ? g_nr.hdrCopy : target);
         ID3D12Resource* resolveTarget =
-            residualAcrossRr ? g_nr.residualEdited : (targetSupportsUav ? target : g_nr.hdrCopy);
+            residualAcrossRr ? g_nr.residualEdited : (useInPlaceUav ? target : g_nr.hdrCopy);
 
         if (residualAcrossRr)
         {
             Barrier(cmdList, g_nr.residualEdited, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        else if (targetSupportsUav)
+        else if (useInPlaceUav)
         {
             TransitionTarget(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
@@ -3611,7 +3862,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         const bool resolved = DispatchPass(cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal,
                                            motionIn, exposureTex, resolveTarget, nullptr, fullFrameDepth);
 
-        if (resolved && !residualAcrossRr && targetSupportsUav)
+        if (resolved && !residualAcrossRr && useInPlaceUav)
         {
             auto dispatchResolveLambda = [&](ID3D12GraphicsCommandList* cmd, const DlssNrConstants& k,
                                              ID3D12Resource* px, ID3D12Resource* ans, ID3D12Resource* orig,
@@ -3674,7 +3925,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             if (accumulated)
                 g_nr.residualHistoryIndex = cur;
         }
-        else if (!targetSupportsUav)
+        else if (!useInPlaceUav)
         {
             Barrier(cmdList, g_nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             const D3D12_RESOURCE_STATES priorTargetState = targetState;
@@ -3691,6 +3942,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
         if (superDownOk)
             Barrier(cmdList, g_nr.outputNative, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (directSrOut != nullptr)
+            Barrier(cmdList, directSrOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         if (g_capture.isActive())
@@ -4501,6 +4755,8 @@ void ReleaseVramNow()
            &g_nr.colorSmall, &g_nr.outputNative, &g_nr.residualEdited, &g_nr.residualHistory[0],
            &g_nr.residualHistory[1], &g_nr.residualComposed })
         ParkNrResource(*r);
+    g_directSr.Release(true);
+    g_directSr.sessionFailed = false;
     DlssNr::Weights::ReleasePreviousCopies(DlssNr::Nvfp4Bridge::LastDevice(), 0);
     g_nr.width = g_nr.height = g_nr.workWidth = g_nr.workHeight = 0;
     g_nr.startupSettleFrames = 0;
@@ -4544,6 +4800,9 @@ void Shutdown()
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
 
     g_nrRetired.FreeAll(FreeNrRetiredNow);
+    g_directSr.Release(false);
+    g_directSr.device = nullptr;
+    g_directSr.sessionFailed = false;
     DlssNr::PassBorrowBridge::ReleaseAll();
     DlssNr::CompareBridge::ReleaseAll();
     DlssNr::Nvfp4Bridge::ReleaseAll();

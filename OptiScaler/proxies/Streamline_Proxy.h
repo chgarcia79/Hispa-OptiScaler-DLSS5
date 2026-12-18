@@ -14,6 +14,8 @@
 #include <sl_dlss_g.h>
 #include <sl_reflex.h>
 
+#include <mutex>
+
 #pragma comment(lib, "Version.lib")
 
 class StreamlineProxy
@@ -66,6 +68,7 @@ class StreamlineProxy
 
     static bool LoadStreamline()
     {
+        std::lock_guard<std::mutex> lock(_loadMutex);
         if (_dll != nullptr)
             return true;
 
@@ -517,6 +520,8 @@ class StreamlineProxy
     inline static PFN_slPCLGetState _slPCLGetState = nullptr;
     inline static PFN_slPCLSetMarker _slPCLSetMarker = nullptr;
     inline static PFN_slPCLSetOptions _slPCLSetOptions = nullptr;
+
+    inline static std::mutex _loadMutex;
 
     inline static void slLogCallback(sl::LogType type, const char* msg)
     {
