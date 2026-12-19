@@ -54,10 +54,12 @@ template <typename HelpFn> inline void RenderNvfp4PresetSelector(::Config* confi
         "INT8 Original - Alternate training",
         "INT8 2xPass-in-one",
         "INT8 2xPass-in-one - Alternate training",
+        "INT8 Optimized (Preset B)",
         "NVFP4 Original (RTX 50 4-bit)",
         "NVFP4 2xPass-in-one (RTX 50 4-bit)",
         "NVFP4 3xPass-in-one (RTX 50 4-bit)"
     };
+    static_assert(std::size(kNames) == std::size(Nvfp4::kModels), "kNames must match Nvfp4::kModels");
     const uint32_t current = config->DlssNrPreset.value_or_default();
     int idx = PresetToComboIndex(current);
     if (ImGui::Combo("Preset del modelo IA", &idx, kNames, IM_ARRAYSIZE(kNames)))
@@ -106,10 +108,12 @@ inline void RenderNvfp4PassPresetCombo(const char* label, ::Config* config, uint
         "INT8 Original - Alternate training",
         "INT8 2xPass-in-one",
         "INT8 2xPass-in-one - Alternate training",
+        "INT8 Optimized (Preset B)",
         "NVFP4 Original",
         "NVFP4 2xPass-in-one",
         "NVFP4 3xPass-in-one"
     };
+    static_assert(std::size(kPassNames) == std::size(Nvfp4::kModels), "kPassNames must match Nvfp4::kModels");
     const uint32_t cur = (passIndex < std::size(config->DlssNrPassOverrides) &&
                           config->DlssNrPassOverrides[passIndex].preset.has_value())
                              ? config->DlssNrPassOverrides[passIndex].preset.value()

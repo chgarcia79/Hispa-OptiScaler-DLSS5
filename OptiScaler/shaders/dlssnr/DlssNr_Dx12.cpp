@@ -3960,10 +3960,27 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
     else
     {
-        g_nr.failed = true;
-        g_nr.reason = "the model refused to run";
-        LOG_ERROR("DLSS-NR evaluate returned 0x{:X} ({}), disabling for this session", (uint32_t) result,
-                  NgxResultName((unsigned int) result));
+        const unsigned int activePreset = (unsigned int) cfg.DlssNrPreset.value_or_default();
+        if (DlssNr::Nvfp4::IsNvfp4(activePreset) || g_nr.nativeHostActive)
+        {
+            static unsigned int s_lastNativeFailPreset = 0u;
+            if (s_lastNativeFailPreset != activePreset)
+            {
+                s_lastNativeFailPreset = activePreset;
+                const auto problem = DlssNr::Nvfp4::Problem();
+                LOG_WARN("DLSS-NR native host preset {} ({}) could not run (passthrough active; choose another preset): {}",
+                         activePreset, DlssNr::Nvfp4::ModelName(activePreset),
+                         problem.empty() ? NgxResultName((unsigned int) result) : problem);
+            }
+            EnsureSeparateOutputPassthrough();
+        }
+        else
+        {
+            g_nr.failed = true;
+            g_nr.reason = "the model refused to run";
+            LOG_ERROR("DLSS-NR evaluate returned 0x{:X} ({}), disabling for this session", (uint32_t) result,
+                      NgxResultName((unsigned int) result));
+        }
     }
 
     MakeModelWritable(g_nr.output);

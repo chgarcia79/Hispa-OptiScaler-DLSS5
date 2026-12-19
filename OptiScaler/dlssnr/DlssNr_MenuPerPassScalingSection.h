@@ -45,6 +45,15 @@ inline void RenderPerPassScalingSection(ConfigLike* config, HelpFn helpMarker)
             return;
         }
 
+        int passesUi = static_cast<int>(totalPasses);
+        ImGui::SetNextItemWidth(140.0f);
+        if (ImGui::SliderInt("Pases", &passesUi, 1, 10))
+            config->DlssNrPasses = static_cast<uint32_t>(std::clamp(passesUi, 1, 10));
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Volver a 1 Pase"))
+            config->DlssNrPasses = 1u;
+        ImGui::Spacing();
+
         static const char* kTransfers[] = {
             "Default (Heredar Pase 1)",
             "Residual (Delta Emparejado)",

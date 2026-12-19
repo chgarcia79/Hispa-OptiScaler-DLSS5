@@ -342,6 +342,10 @@ void NvApiHooks::Hook(HMODULE nvapiModule)
             LOG_ERROR("Failed to hook NvAPI_QueryInterface: {:X}", detourResult);
             o_NvAPI_QueryInterface = nullptr;
         }
+        else
+        {
+            DlssNr::Nvfp4::SetDriverQuery(reinterpret_cast<void*>(o_NvAPI_QueryInterface));
+        }
     }
 }
 
