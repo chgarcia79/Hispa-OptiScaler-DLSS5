@@ -10,4 +10,7 @@ class VulkanHooks
 
     static void Hook(HMODULE vulkan1);
     static void Unhook();
+
+    // Called per upscaler evaluate; logs once when frames keep coming but presents no longer reach us
+    static void CheckPresentAlive();
 };

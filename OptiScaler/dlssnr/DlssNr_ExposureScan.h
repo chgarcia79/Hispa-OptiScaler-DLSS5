@@ -91,7 +91,8 @@ enum class Verdict
     Waiting,   // scanning, nothing shaped like an exposure has appeared
     Watching,  // candidates found, none of them has moved yet
     Found,     // at least one candidate moves -- this is the result
-    Barren     // watched long enough with no movement to keep hoping
+    Barren,    // watched long enough with no movement to keep hoping
+    Churned    // aborted by transient resource churn guard
 };
 
 Verdict Where();
@@ -103,6 +104,14 @@ const char* Headline();
 std::vector<Candidate> Report();
 const char* Status();
 bool Scanning();
+
+// Anti-hang DX12 guard telemetry and resource lifecycle hooks (v1.0.4-dev20).
+uint32_t SkippedPlacedCount();
+uint32_t RecentFreedCount();
+bool IsChurnAborted();
+void ResetChurnAbort();
+void MarkCommittedResource(ID3D12Resource* resource);
+void NoteResourceDestroyed(ID3D12Resource* resource);
 
 // ---------------------------------------------------------------------------------------------
 // Multi-point anchoring. See dlssnr/design/multi-point-anchoring.md.

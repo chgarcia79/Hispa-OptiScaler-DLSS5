@@ -21,6 +21,9 @@
 #include "DlssNr_MenuPresetsCalibrateSection.h"
 #include "DlssNr_MenuPassShortcutsSection.h"
 #include "DlssNr_MenuDiagnosticsSection.h"
+#include "DlssNr_MenuExposureGuardSection.h"
+#include "DlssNr_MenuRuntimeGuardsSection.h"
+#include "DlssNr_MenuStuttometerSection.h"
 #include "DlssNr_ModelParameters.h"
 #include "DlssNr_SteadyValue.h"
 
@@ -1357,6 +1360,9 @@ void RenderMenu(Config* config, float menuResScale)
         RenderPresetsCalibrateSection(config, HelpMarker);
         RenderPassShortcutsSection(config, HelpMarker);
         RenderDiagnosticsSection(config, HelpMarker);
+        RenderExposureGuardSection(config, HelpMarker);
+        RenderRuntimeGuardsSection(config, HelpMarker);
+        RenderStuttometerSection(config, HelpMarker);
 
         ImGui::SeparatorText("Comparativa A/B");
 

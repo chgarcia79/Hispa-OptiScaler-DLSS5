@@ -10,10 +10,12 @@
 #include <resource_tracking/ResTrack_dx12.h>
 
 #include <nvapi/fakenvapi.h>
+#include <low_latency/ll_util.h>
 
 #include <magic_enum.hpp>
 
 #include <DirectXMath.h>
+#include <cmath>
 
 using namespace DirectX;
 
@@ -483,6 +485,8 @@ bool XeFG_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQu
     _gameCommandQueue = realQueue;
     _swapChain = *swapChain;
     _hwnd = hwnd;
+    _appliedSceneChangeThreshold = -1.0f;
+    SyncSceneChangeThreshold();
 
     return true;
 }
@@ -669,6 +673,8 @@ bool XeFG_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue* cmdQ
     _gameCommandQueue = realQueue;
     _swapChain = *swapChain;
     _hwnd = hwnd;
+    _appliedSceneChangeThreshold = -1.0f;
+    SyncSceneChangeThreshold();
 
     return true;
 }
@@ -812,6 +818,8 @@ bool XeFG_Dx12::Dispatch()
     }
 
     auto& state = State::Instance();
+
+    SyncSceneChangeThreshold();
 
     const bool hasHudlessNow = IsUsingHudless(fIndex);
     const bool desiredUiComp = (Config::Instance()->FGXeFGUIComposition.value_or_default() ||
@@ -1150,13 +1158,26 @@ bool XeFG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount)
     if (XeMfgLoader::AnyEnabledForSession())
         effectiveMax = (std::max)(effectiveMax, 5);
 
+    // PR #72: With XeMFG Source=Game, cap offered/applied frames to MaxInterpolatedFrames (default 3 = 4X; 1..5 = 2X..6X)
+    const int offeredCap = GetOfferedMaxFrames(effectiveMax);
+    State::Instance().xeMfgOfferedMaxFrames.store(offeredCap, std::memory_order_relaxed);
+    if (IsGameDrivenMfg() && interpolatedFrameCount > static_cast<UINT>(offeredCap))
+    {
+        if (!_loggedGameCapOnce.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_INFO("XeMFG Source=Game: game requested {}X ({} interpolated frames), capping to offered max {}X ({})",
+                     interpolatedFrameCount + 1, interpolatedFrameCount, offeredCap + 1, offeredCap);
+        }
+        interpolatedFrameCount = static_cast<UINT>(offeredCap);
+    }
+
     if (effectiveMax > 0 && interpolatedFrameCount > static_cast<UINT>(effectiveMax))
         interpolatedFrameCount = static_cast<UINT>(effectiveMax);
 
     _maxInterpolationCount = (std::max)(_maxInterpolationCount, static_cast<int>(interpolatedFrameCount));
     Config::Instance()->FGXeFGInterpolationCount.set_volatile_value(interpolatedFrameCount);
 
-    if (XeMfgLoader::IsEnabled() && interpolatedFrameCount > 0)
+    if (XeMfgLoader::IsEnabled() && interpolatedFrameCount > 0 && !IsGameDrivenMfg())
     {
         const unsigned int ceiling = _dynMfgEnabled.load(std::memory_order_relaxed)
                                          ? (std::max)(interpolatedFrameCount,
@@ -1429,7 +1450,20 @@ bool XeFG_Dx12::Present()
         SetInterpolatedFrameCount(static_cast<UINT>(pendingCount));
 
     SyncForceUiRecomposition();
+    SyncSceneChangeThreshold();
     UpdateDynamicMfg();
+
+    // PR #482: XeLL pre-input sleep when Neural Rendering + XeFG are active and game marks frames without sleeping
+    if (IsActive() && !IsPaused() && LowLatencyUtil::EvaluateNrFgPreInputSleep(_fgFramePresentId, GetCurrentThreadId()))
+    {
+#ifndef LOW_LATENCY_INPUTS
+        if (auto* xellCtx = static_cast<xell_context_handle_t>(fakenvapi::getCurrentContext());
+            xellCtx != nullptr && XeLLProxy::Sleep() != nullptr)
+        {
+            XeLLProxy::Sleep()(xellCtx, static_cast<uint32_t>(_fgFramePresentId));
+        }
+#endif
+    }
 
     auto fIndex = GetIndexWillBeDispatched();
     LOG_DEBUG("fIndex: {}", fIndex);
@@ -1849,6 +1883,9 @@ bool XeFG_Dx12::ReleaseSwapchain(HWND hwnd)
         State::Instance().currentFGSwapchain = nullptr;
     }
 
+    _appliedSceneChangeThreshold = -1.0f;
+    LowLatencyUtil::ResetNrFgPreInputSleep();
+
     ReleaseObjects();
 
     if (Config::Instance()->FGUseMutexForSwapchain.value_or_default())
@@ -1865,6 +1902,60 @@ void XeFG_Dx12::SetDynamicMfgConfig(bool enabled, int targetFps, bool forceUiRec
     _dynMfgEnabled.store(enabled, std::memory_order_release);
     _dynMfgTargetFps.store((std::max)(0, targetFps), std::memory_order_release);
     _forceUiRecompRequested.store(forceUiRecomp, std::memory_order_release);
+}
+
+bool XeFG_Dx12::IsGameDrivenMfg() const
+{
+    const auto fgInput = State::Instance().activeFgInput;
+    return !XeMfgLoader::IsSourceOptiScaler() || fgInput == FGInput::DLSSG || fgInput == FGInput::XeFG;
+}
+
+int XeFG_Dx12::GetOfferedMaxFrames(int providerMax) const
+{
+    const int hwMax = std::clamp(providerMax, 1, 5);
+    const int configured = State::Instance().xeMfgOfferedMaxFrames.load(std::memory_order_acquire);
+    const int safeConfigured = (configured >= 1 && configured <= 5) ? configured : 3;
+    return (std::min)(hwMax, safeConfigured);
+}
+
+void XeFG_Dx12::SetGameOfferedMaxFrames(int maxFrames)
+{
+    const int clamped = std::clamp(maxFrames, 1, 5);
+    State::Instance().xeMfgOfferedMaxFrames.store(clamped, std::memory_order_release);
+
+    // PR #72: If user lowers the slider live below the active multiplier, dynamically step down on next Present
+    // without forcing a higher multiplier or lowering the provider ceiling patch.
+    if (_framesToInterpolate > clamped)
+        RequestInterpolatedFrameCount(static_cast<UINT>(clamped));
+}
+
+void XeFG_Dx12::SyncSceneChangeThreshold()
+{
+    if (_swapChainContext == nullptr || XeFGProxy::SetSceneChangeThreshold() == nullptr)
+        return;
+
+    auto* cfg = Config::Instance();
+    if (cfg == nullptr)
+        return;
+
+    const float threshold = std::clamp(cfg->XeFGSceneChangeThreshold.value_or_default(), 0.05f, 1.00f);
+    if (_appliedSceneChangeThreshold >= 0.0f && std::abs(threshold - _appliedSceneChangeThreshold) < 0.0005f)
+        return;
+
+#ifndef DONT_USE_XMX
+    ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+#endif
+    const auto res = XeFGProxy::SetSceneChangeThreshold()(_swapChainContext, threshold);
+    if (res == XEFG_SWAPCHAIN_RESULT_SUCCESS)
+    {
+        _appliedSceneChangeThreshold = threshold;
+        LOG_INFO("XeFG SceneChangeThreshold applied: {:.2f}", threshold);
+    }
+    else
+    {
+        LOG_WARN("XeFG SetSceneChangeThreshold({:.2f}) failed: {} ({})", threshold, magic_enum::enum_name(res),
+                 static_cast<int>(res));
+    }
 }
 
 XeFG_Dx12::DynamicMfgStatus XeFG_Dx12::GetDynamicMfgStatus() const
@@ -1891,6 +1982,11 @@ XeFG_Dx12::DynamicMfgStatus XeFG_Dx12::GetDynamicMfgStatus() const
     st.forceUiRecompBlockedDx11 = _uiRecompBlockedDx11.load(std::memory_order_relaxed);
     st.forceUiRecompBlockedHudfixOff = _uiRecompBlockedHudfix.load(std::memory_order_relaxed);
     st.hudlessCaptured = _statusHudlessCaptured.load(std::memory_order_relaxed);
+    st.offeredMaxFrames = std::clamp(State::Instance().xeMfgOfferedMaxFrames.load(std::memory_order_relaxed), 1, 5);
+    st.sceneChangeThreshold = Config::Instance()
+                                  ? std::clamp(Config::Instance()->XeFGSceneChangeThreshold.value_or_default(), 0.05f, 1.00f)
+                                  : 0.35f;
+    st.sourceIsGame = IsGameDrivenMfg();
     return st;
 }
 
@@ -2016,13 +2112,20 @@ void XeFG_Dx12::UpdateDynamicMfg()
         hwMax = (std::max)(hwMax, 5);
     hwMax = std::clamp(hwMax, 1, 5);
 
+    const int offeredCap = GetOfferedMaxFrames(hwMax);
+    State::Instance().xeMfgOfferedMaxFrames.store(offeredCap, std::memory_order_relaxed);
+
+    // Dynamically lower active multiplier if user lowered offered max live under Source=Game
+    if (IsGameDrivenMfg() && fgRunning && _framesToInterpolate > offeredCap)
+        SetInterpolatedFrameCount(static_cast<UINT>(offeredCap));
+
     int ceiling = _userConfiguredMaxFrames.load(std::memory_order_acquire);
     if (ceiling <= 0)
     {
         ceiling = config->FGXeFGInterpolationCount.value_for_config().value_or(
             config->FGXeFGInterpolationCount.value_or_default());
     }
-    ceiling = std::clamp(ceiling, 1, hwMax);
+    ceiling = std::clamp(ceiling, 1, IsGameDrivenMfg() ? offeredCap : hwMax);
     _effectiveCeilingFrames.store(ceiling, std::memory_order_relaxed);
 
     const int cfgTarget = _dynMfgTargetFps.load(std::memory_order_acquire);

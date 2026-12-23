@@ -55,6 +55,71 @@ static ID3D12Fence* resizeFence = nullptr;
 static UINT64 resizeFenceValue = 0;
 static HANDLE resizeFenceEvent = nullptr;
 
+// PR #486: Resolve DXGI 0x0 ResizeBuffers/ResizeBuffers1 dimensions using client rect,
+// falling back to the previous swapchain description when minimized (0x0 client rect).
+static void ResolveZeroResizeDimensions(HWND hWnd, const DXGI_SWAP_CHAIN_DESC& prevDesc, UINT& width, UINT& height)
+{
+    if (width != 0 && height != 0)
+        return;
+
+    const HWND targetHwnd = (hWnd != nullptr) ? hWnd : prevDesc.OutputWindow;
+    UINT resolvedW = 0;
+    UINT resolvedH = 0;
+
+    if (targetHwnd != nullptr)
+    {
+        RECT clientRect {};
+        if (GetClientRect(targetHwnd, &clientRect))
+        {
+            const LONG cw = clientRect.right - clientRect.left;
+            const LONG ch = clientRect.bottom - clientRect.top;
+            if (cw > 0 && ch > 0)
+            {
+                resolvedW = static_cast<UINT>(cw);
+                resolvedH = static_cast<UINT>(ch);
+            }
+        }
+    }
+
+    if (width == 0)
+        width = (resolvedW > 0) ? resolvedW : prevDesc.BufferDesc.Width;
+    if (height == 0)
+        height = (resolvedH > 0) ? resolvedH : prevDesc.BufferDesc.Height;
+
+    LOG_DEBUG("Resolved 0x0 ResizeBuffers dimensions: {}x{} (prev {}x{})", width, height, prevDesc.BufferDesc.Width,
+              prevDesc.BufferDesc.Height);
+}
+
+// PR #486: Ignore hidden 1x1 dummy swapchains and collapsed/minimized windows so they do not steal overlay focus.
+static bool IsHiddenTinySwapchain(IDXGISwapChain* pSwapChain, HWND hWnd, bool isUWP)
+{
+    if (pSwapChain != nullptr)
+    {
+        DXGI_SWAP_CHAIN_DESC scDesc {};
+        if (SUCCEEDED(pSwapChain->GetDesc(&scDesc)))
+        {
+            if (scDesc.BufferDesc.Width <= 1 || scDesc.BufferDesc.Height <= 1)
+                return true;
+        }
+    }
+
+    if (hWnd != nullptr && !isUWP)
+    {
+        RECT clientRect {};
+        if (GetClientRect(hWnd, &clientRect))
+        {
+            const LONG cw = clientRect.right - clientRect.left;
+            const LONG ch = clientRect.bottom - clientRect.top;
+            if (cw <= 0 || ch <= 0)
+                return true;
+            if ((cw <= 1 || ch <= 1) && !IsWindowVisible(hWnd))
+                return true;
+        }
+    }
+
+    return false;
+}
+
 static void WaitForGPUIdle(IUnknown* object)
 {
     if (State::Instance().currentD3D12Device == nullptr || object == nullptr)
@@ -370,18 +435,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
             currentFeature->TickFrozenCheck();
 
-        // Draw overlay (skip 0x0 or collapsed D3D11 overlay/minimized client windows - PR #60)
-        bool skipZeroOverlayRect = false;
-        if (isD3D11 && hWnd != nullptr && !isUWP)
-        {
-            RECT clientRect {};
-            if (GetClientRect(hWnd, &clientRect) &&
-                ((clientRect.right - clientRect.left) <= 0 || (clientRect.bottom - clientRect.top) <= 0))
-            {
-                skipZeroOverlayRect = true;
-            }
-        }
-        if (!skipZeroOverlayRect)
+        // Draw overlay (skip 0x0 / minimized client windows and hidden 1x1 dummy swapchains - PR #60 / PR #486)
+        if (!IsHiddenTinySwapchain(pSwapChain, hWnd, isUWP))
             MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
 
 #ifdef LOW_LATENCY_INPUTS
@@ -834,14 +889,20 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount
     DXGI_SWAP_CHAIN_DESC desc {};
     _real->GetDesc(&desc);
 
-    if (Config::Instance()->FGEnabled.value_or_default())
+    ResolveZeroResizeDimensions(_handle, desc, Width, Height);
+
+    const bool isTinyDummySwapchain = (desc.BufferDesc.Width <= 1 || desc.BufferDesc.Height <= 1) &&
+                                      (Width <= 1 || Height <= 1);
+
+    if (Config::Instance()->FGEnabled.value_or_default() && !isTinyDummySwapchain)
     {
         State::Instance().fgResetCapturedResources = true;
         State::Instance().fgOnlyUseCapturedResources = false;
         State::Instance().fgChanged = true;
     }
 
-    MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    if (!isTinyDummySwapchain)
+        MenuOverlayDx::CleanupRenderTarget(true, _handle);
 
     State::Instance().scChanged = true;
 
@@ -1290,14 +1351,20 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
     DXGI_SWAP_CHAIN_DESC desc {};
     _real->GetDesc(&desc);
 
-    if (Config::Instance()->FGEnabled.value_or_default())
+    ResolveZeroResizeDimensions(_handle, desc, Width, Height);
+
+    const bool isTinyDummySwapchain = (desc.BufferDesc.Width <= 1 || desc.BufferDesc.Height <= 1) &&
+                                      (Width <= 1 || Height <= 1);
+
+    if (Config::Instance()->FGEnabled.value_or_default() && !isTinyDummySwapchain)
     {
         State::Instance().fgResetCapturedResources = true;
         State::Instance().fgOnlyUseCapturedResources = false;
         State::Instance().fgChanged = true;
     }
 
-    MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    if (!isTinyDummySwapchain)
+        MenuOverlayDx::CleanupRenderTarget(true, _handle);
 
     State::Instance().scChanged = true;
 

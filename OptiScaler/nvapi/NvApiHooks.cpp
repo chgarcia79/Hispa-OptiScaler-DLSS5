@@ -15,6 +15,73 @@
 #include <framegen/dlssg/DlssgPresetPolicy.h>
 #include <framegen/dlssg/AdaMfgCeiling.h>
 
+#include <atomic>
+#include <cwctype>
+#include <filesystem>
+#include <intrin.h>
+
+#pragma intrinsic(_ReturnAddress)
+
+namespace
+{
+constexpr NvU32 kStreamlineOtaOverrideId = 0x10E41E06;
+
+std::wstring ToLowerW(std::wstring_view s)
+{
+    std::wstring out(s);
+    for (auto& ch : out)
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    return out;
+}
+
+bool IsOptiOwnStreamlineCaller(const void* returnAddress)
+{
+    if (returnAddress == nullptr)
+        return false;
+
+    HMODULE caller = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(returnAddress), &caller) ||
+        caller == nullptr)
+        return false;
+
+    const auto& state = State::Instance();
+    if (caller == state.optiSlInterposer || caller == state.optiSlCommon || caller == state.optiSlDLSSG ||
+        caller == state.optiSlReflex || caller == state.optiSlPCL || caller == state.optiDLSSG)
+        return true;
+
+    std::wstring fullPath(32768, L'\0');
+    const DWORD len = GetModuleFileNameW(caller, fullPath.data(), static_cast<DWORD>(fullPath.size()));
+    if (len == 0 || len >= fullPath.size())
+        return false;
+    fullPath.resize(len);
+
+    const std::filesystem::path callerFsPath = std::filesystem::path(fullPath).lexically_normal();
+    const std::wstring fileName = ToLowerW(callerFsPath.filename().wstring());
+
+    // Private Streamline DLL naming (f5low / OptiScaler private copies)
+    if (fileName == L"xefg_slinterposer.dll" || fileName.rfind(L"sl.xefg_", 0) == 0)
+        return true;
+
+    // Any DLL loaded from OptiScaler's own streamline folder (including sl.*.dll)
+    auto* cfg = Config::Instance();
+    if (cfg != nullptr && cfg->MainDllPath.has_value())
+    {
+        const std::filesystem::path ownSlDir =
+            (std::filesystem::path(cfg->MainDllPath.value()) / L"streamline").lexically_normal();
+        const std::wstring callerLower = ToLowerW(callerFsPath.wstring());
+        std::wstring dirLower = ToLowerW(ownSlDir.wstring());
+        if (!dirLower.empty() && dirLower.back() != L'\\' && dirLower.back() != L'/')
+            dirLower.push_back(L'\\');
+
+        if (!dirLower.empty() && callerLower.rfind(dirLower, 0) == 0)
+            return true;
+    }
+
+    return false;
+}
+} // namespace
+
 // #define LOG_ALL_DRS_GET_CALLS
 
 #ifdef LOG_ALL_DRS_GET_CALLS
@@ -69,12 +136,38 @@ NvAPI_Status __stdcall NvApiHooks::hkNvAPI_DRS_GetSetting(NvDRSSessionHandle hSe
 
     auto result = o_NvAPI_DRS_GetSetting(hSession, hProfile, settingId, pSetting);
 
-    if (settingId == 0x10E41E06 && Config::Instance()->StreamlineSkipNvidiaAppOverride.value_or_default() &&
-        pSetting != nullptr && pSetting->version == NVDRS_SETTING_VER)
+    if (settingId == kStreamlineOtaOverrideId && pSetting != nullptr && pSetting->version == NVDRS_SETTING_VER)
     {
-        pSetting->settingType = NVDRS_DWORD_TYPE;
-        pSetting->u32CurrentValue = 0;
-        return NVAPI_OK;
+        if (Config::Instance()->StreamlineSkipNvidiaAppOverride.value_or_default())
+        {
+            pSetting->settingType = NVDRS_DWORD_TYPE;
+            pSetting->u32CurrentValue = 0;
+            State::Instance().dlssOtaOverrideBlockedCount.fetch_add(1, std::memory_order_relaxed);
+            return NVAPI_OK;
+        }
+
+        // PR #484: Keep OptiScaler's own Streamline stack instead of NVIDIA App OTA override plugins.
+        // Only answers 0 for callers inside OptiScaler's own streamline folder / own sl.*.dll; the game keeps its setting.
+        if (Config::Instance()->DlssGIgnoreDriverOtaOverride.value_or_default() &&
+            State::Instance().activeFgOutput == FGOutput::DLSSG &&
+            State::Instance().activeFgNvngx == FGNvngxReplacement::None &&
+            result == NVAPI_OK && pSetting->settingType == NVDRS_DWORD_TYPE && pSetting->u32CurrentValue != 0 &&
+            IsOptiOwnStreamlineCaller(_ReturnAddress()))
+        {
+            pSetting->settingId = kStreamlineOtaOverrideId;
+            pSetting->settingType = NVDRS_DWORD_TYPE;
+            pSetting->u32CurrentValue = 0;
+            State::Instance().dlssOtaOverrideBlockedCount.fetch_add(1, std::memory_order_relaxed);
+
+            static std::atomic<bool> s_otaOverrideBlockedLogged { false };
+            if (!s_otaOverrideBlockedLogged.exchange(true, std::memory_order_relaxed))
+            {
+                LOG_INFO("DLSS-G: Ignored NVIDIA driver Streamline OTA override (0x10E41E06) for OptiScaler's own "
+                         "Streamline module; keeping local Streamline stack");
+            }
+
+            return NVAPI_OK;
+        }
     }
 
     if (settingId == DlssgPresetPolicy::kSettingId && pSetting != nullptr)

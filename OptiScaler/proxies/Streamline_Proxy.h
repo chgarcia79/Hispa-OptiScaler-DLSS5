@@ -8,6 +8,8 @@
 #include <proxies/Ntdll_Proxy.h>
 #include <proxies/KernelBase_Proxy.h>
 #include <hooks/Streamline_Hooks.h>
+#include <hooks/LibraryLoad_Hooks.h>
+#include <nvapi/NvApiHooks.h>
 
 #include <sl.h>
 #include <sl_pcl.h>
@@ -66,22 +68,31 @@ class StreamlineProxy
 
     static HMODULE Module() { return _dll; }
 
+    static bool IsOwnStreamlineLoadingOnThisThread() { return _inOwnStreamlineLoad; }
+
+    // PR #68: Ensure NVAPI is hooked BEFORE OptiScaler starts its own Streamline session (slInit),
+    // otherwise nvapi64.dll loaded during slInit runs unhooked (missing DRS/arch/Reflex/NR hooks).
+    static void EnsureNvApiHookedBeforeOwnStreamline()
+    {
+        if (NvApiHooks::o_NvAPI_QueryInterface != nullptr)
+            return;
+
+        if (HMODULE existingNvapi = GetModuleHandleW(L"nvapi64.dll"); existingNvapi != nullptr)
+        {
+            NvApiHooks::Hook(existingNvapi);
+            return;
+        }
+
+        LibraryLoadHooks::LoadNvApi();
+    }
+
     static bool LoadStreamline()
     {
-        std::lock_guard<std::mutex> lock(_loadMutex);
+        std::lock_guard<std::recursive_mutex> lock(_initMutex);
         if (_dll != nullptr)
             return true;
 
-        auto owner = State::GetOwner();
-        if (State::Instance().activeFgOutput == FGOutput::DLSSG &&
-            State::Instance().activeFgNvngx != FGNvngxReplacement::None)
-        {
-            State::DisableChecks(owner, "sl.");
-        }
-        else
-        {
-            State::DisableChecks(owner);
-        }
+        ScopedOwnStreamlineLoad scopedLoad {};
 
         std::filesystem::path localSlPath(Config::Instance()->MainDllPath.value());
         localSlPath = localSlPath / L"streamline"; // Hardcoded streamline folder
@@ -89,8 +100,6 @@ class StreamlineProxy
         std::filesystem::path slInterposerPath = localSlPath / L"sl.interposer.dll";
         LOG_INFO(L"Trying to load sl.interposer.dll from dll path: {}", slInterposerPath.wstring());
         _dll = NtdllProxy::LoadLibraryExW_Ldr(slInterposerPath.c_str(), NULL, NULL);
-
-        State::EnableChecks(owner);
 
         if (_dll != nullptr)
         {
@@ -290,8 +299,11 @@ class StreamlineProxy
 
     static bool InitWithD3D12(ID3D12Device* device)
     {
+        std::lock_guard<std::recursive_mutex> lock(_initMutex);
         if (_isD3D12Inited)
             return true;
+
+        EnsureNvApiHookedBeforeOwnStreamline();
 
         if (!StreamlineProxy::LoadStreamline())
             return false;
@@ -321,6 +333,7 @@ class StreamlineProxy
         auto nvngxDlssPath = Util::FindFilePath(exePath, "nvngx_dlss.dll");
         auto nvngxDlssDPath = Util::FindFilePath(exePath, "nvngx_dlssd.dll");
         auto nvngxDlssGPath = Util::FindFilePath(exePath, "nvngx_dlssg.dll");
+        auto nvngxDlssNrPath = Util::FindFilePath(exePath, "nvngx_dlssnr.dll");
 
         std::vector<std::wstring> pathStorage;
 
@@ -340,6 +353,9 @@ class StreamlineProxy
         if (Config::Instance()->DLSSFeaturePath.has_value())
             pathStorage.push_back(Config::Instance()->DLSSFeaturePath.value());
 
+        if (nvngxDlssNrPath.has_value())
+            pathStorage.push_back(nvngxDlssNrPath.value().parent_path().wstring());
+
         // Streamline makes a copy of those
         std::vector<const wchar_t*> paths;
         paths.reserve(pathStorage.size());
@@ -350,20 +366,11 @@ class StreamlineProxy
         pref.pathsToPlugins = paths.data();
         pref.numPathsToPlugins = (uint32_t) paths.size();
 
-        auto owner = State::GetOwner();
-        if (State::Instance().activeFgOutput == FGOutput::DLSSG &&
-            State::Instance().activeFgNvngx != FGNvngxReplacement::None)
+        sl::Result initResult = sl::Result::eErrorNotInitialized;
         {
-            State::DisableChecks(owner, "sl.");
+            ScopedOwnStreamlineLoad scopedLoad {};
+            initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
         }
-        else
-        {
-            State::DisableChecks(owner);
-        }
-
-        auto initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
-
-        State::EnableChecks(owner);
 
         if (initResult == sl::Result::eOk)
         {
@@ -396,8 +403,11 @@ class StreamlineProxy
 
     static bool InitWithD3D11(ID3D11Device* device)
     {
+        std::lock_guard<std::recursive_mutex> lock(_initMutex);
         if (_isD3D11Inited)
             return true;
+
+        EnsureNvApiHookedBeforeOwnStreamline();
 
         if (!StreamlineProxy::LoadStreamline())
             return false;
@@ -421,7 +431,11 @@ class StreamlineProxy
         pref.flags |= sl::PreferenceFlags::eUseManualHooking;
         pref.flags |= sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 
-        auto initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
+        sl::Result initResult = sl::Result::eErrorNotInitialized;
+        {
+            ScopedOwnStreamlineLoad scopedLoad {};
+            initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
+        }
 
         if (initResult == sl::Result::eOk)
         {
@@ -521,7 +535,30 @@ class StreamlineProxy
     inline static PFN_slPCLSetMarker _slPCLSetMarker = nullptr;
     inline static PFN_slPCLSetOptions _slPCLSetOptions = nullptr;
 
-    inline static std::mutex _loadMutex;
+    // PR #68: Scope check suppression to OptiScaler's own Streamline loader thread and limit
+    // State::DisableChecks to "sl." only (never wildcard "") so game threads never miss nvngx.dll hooks.
+    struct ScopedOwnStreamlineLoad
+    {
+        UINT owner = 0;
+        bool prevThreadFlag = false;
+
+        ScopedOwnStreamlineLoad()
+        {
+            prevThreadFlag = _inOwnStreamlineLoad;
+            _inOwnStreamlineLoad = true;
+            owner = State::GetOwner();
+            State::DisableChecks(owner, "sl.");
+        }
+
+        ~ScopedOwnStreamlineLoad()
+        {
+            State::EnableChecks(owner);
+            _inOwnStreamlineLoad = prevThreadFlag;
+        }
+    };
+
+    inline static std::recursive_mutex _initMutex;
+    inline static thread_local bool _inOwnStreamlineLoad = false;
 
     inline static void slLogCallback(sl::LogType type, const char* msg)
     {

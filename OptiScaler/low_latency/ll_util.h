@@ -2,6 +2,7 @@
 
 #include "SysUtils.h"
 #include <nvapi.h>
+#include <atomic>
 #include <string>
 #include <map>
 #include <cstdint>
@@ -262,3 +263,49 @@ inline std::string from_error_nr(const int16_t error_nr)
     auto it = errors.find(error_nr);
     return it != errors.end() ? it->second : "UNKNOWN_ERROR";
 }
+
+// PR #482: XeLL pre-input sleep support when Neural Rendering + Frame Generation are active
+// and the game submits frame markers without calling Sleep, keeping Auto low-latency active.
+namespace LowLatencyUtil
+{
+class XellPreInputSleepTracker
+{
+  public:
+    static constexpr uint64_t kFramesWithoutSleep = 10;
+    static constexpr uint32_t kOrderedFrames = 3;
+    static constexpr uint64_t kOtherCount = 64;
+
+    bool OnSleep(uint64_t id);
+    void OnSimulationEnd(uint64_t id);
+    void OnPresentStart(uint64_t id, uint32_t threadId);
+    bool OnInputSample(uint64_t id, uint32_t threadId);
+    bool OnSimulationStart(uint64_t id, uint32_t threadId);
+    uint64_t SimulationId() const;
+    bool IsPreInputSleepActive() const;
+    void Reset();
+
+  private:
+    void NoteCount(uint64_t id);
+    bool Needed(uint64_t id) const;
+    bool LastFrameLeft(uint32_t threadId) const;
+
+    std::atomic<uint64_t> _sleepId { 0 };
+    std::atomic<uint64_t> _simId { 0 };
+    std::atomic<uint64_t> _simEndId { 0 };
+    std::atomic<uint64_t> _inputId { 0 };
+    std::atomic<uint64_t> _presentId { 0 };
+    std::atomic<uint64_t> _sleptId { 0 };
+    std::atomic<uint32_t> _simThread { 0 };
+    std::atomic<uint32_t> _inputThread { 0 };
+    std::atomic<uint32_t> _presentThread { 0 };
+    std::atomic<uint32_t> _ordered { 0 };
+    std::atomic<bool> _preInputActive { false };
+};
+
+XellPreInputSleepTracker& GlobalXellPreInputTracker();
+bool IsNrAndFgActive();
+bool ShouldKeepAutoLowLatencyActive();
+bool EvaluateNrFgPreInputSleep(uint64_t frameId, uint32_t threadId);
+void NotifyGameSleep(uint64_t frameId);
+void ResetNrFgPreInputSleep();
+} // namespace LowLatencyUtil

@@ -12,13 +12,16 @@
 #include <imgui/imgui_impl_win32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 #include <mutex>
 
 // menu
-// Serializes ImGui/overlay rendering and render-target cleanup across Present threads (#71)
+// Serializes ImGui/overlay rendering and render-target cleanup across async Present threads (#71 / PR #485)
 static std::recursive_mutex g_menuDxMutex;
+static std::atomic<bool> g_dx12CleanupInProgress { false };
+static std::atomic<uint32_t> g_dx12PresentInFlight { 0 };
 static thread_local bool t_inMenuDxPresent = false;
 static int const NUM_BACK_BUFFERS = DXGI_MAX_SWAP_CHAIN_BUFFERS;
 static int const SRV_HEAP_SIZE = 64;
@@ -107,16 +110,26 @@ template <typename T> static void SafeDeferredRelease(T*& ptr)
 
 static void WaitForMenuFence(UINT64 value)
 {
-    if (g_menuFence == nullptr || g_menuFenceEvent == nullptr)
+    if (g_menuFence == nullptr || g_menuFenceEvent == nullptr || value == 0)
         return;
 
-    // A timed out wait leaves a signal on the event, completion is checked again
-    for (int i = 0; i < 2 && g_menuFence->GetCompletedValue() < value; i++)
+    if (g_menuFence->GetCompletedValue() >= value)
+        return;
+
+    if (g_menuFence->SetEventOnCompletion(value, g_menuFenceEvent) != S_OK)
+        return;
+
+    // Bounded 2s wait so long frames (e.g. DLSS-NR) finish before DX12 teardown without hanging on device loss
+    const ULONGLONG deadline = GetTickCount64() + 2000ULL;
+    while (g_menuFence->GetCompletedValue() < value)
     {
-        if (g_menuFence->SetEventOnCompletion(value, g_menuFenceEvent) != S_OK)
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline)
             break;
 
-        WaitForSingleObject(g_menuFenceEvent, 500);
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        if (WaitForSingleObject(g_menuFenceEvent, remaining) == WAIT_TIMEOUT)
+            break;
     }
 }
 
@@ -624,6 +637,13 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                     return;
                 }
 
+                if (g_dx12CleanupInProgress.load(std::memory_order_acquire) || g_pd3dCommandList == nullptr ||
+                    currentSCCommandQueue == nullptr)
+                {
+                    pSwapChain->Release();
+                    return;
+                }
+
                 ID3D12CommandList* ppCommandLists[] = { g_pd3dCommandList };
                 ((ID3D12CommandQueue*) currentSCCommandQueue)->ExecuteCommandLists(1, ppCommandLists);
 
@@ -660,6 +680,14 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
 {
     LOG_FUNC();
 
+    // Signal async Present threads immediately to skip DX12 overlay submission while cleanup acquires the lock (PR #485)
+    struct CleanupScope
+    {
+        bool prev = false;
+        CleanupScope() { prev = g_dx12CleanupInProgress.exchange(true, std::memory_order_acq_rel); }
+        ~CleanupScope() { g_dx12CleanupInProgress.store(prev, std::memory_order_release); }
+    } cleanupScope;
+
     auto fg = State::Instance().currentFG;
     if (fg != nullptr && fg->FrameGenerationContext() != nullptr && fg->IsActive())
     {
@@ -681,19 +709,33 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 {
     State::Instance().presentCount.fetch_add(1, std::memory_order_relaxed);
 
-    // ImGui and the DX11/DX12 overlay state are not reentrant or thread-safe (#71). Skip menu rendering on
-    // nested/concurrent Presents (or while cleanup holds the lock) so the real Present still runs without blocking.
-    if (t_inMenuDxPresent)
+    // ImGui and the DX11/DX12 overlay state are not reentrant or thread-safe (#71 / PR #485). Skip menu rendering on
+    // nested/concurrent Presents or while async DX12 cleanup is in progress so the real Present never blocks or UAFs.
+    if (t_inMenuDxPresent || g_dx12CleanupInProgress.load(std::memory_order_acquire))
         return;
 
+    // Ignore hidden 1x1 dummy swapchains so they never steal menu owner focus (PR #486)
+    if (pSwapChain != nullptr)
+    {
+        DXGI_SWAP_CHAIN_DESC scDesc {};
+        if (SUCCEEDED(pSwapChain->GetDesc(&scDesc)) &&
+            (scDesc.BufferDesc.Width <= 1 || scDesc.BufferDesc.Height <= 1))
+            return;
+    }
+
     std::unique_lock<std::recursive_mutex> menuLock(g_menuDxMutex, std::try_to_lock);
-    if (!menuLock.owns_lock())
+    if (!menuLock.owns_lock() || g_dx12CleanupInProgress.load(std::memory_order_acquire))
         return;
 
     t_inMenuDxPresent = true;
+    g_dx12PresentInFlight.fetch_add(1, std::memory_order_acq_rel);
     struct PresentScope
     {
-        ~PresentScope() { t_inMenuDxPresent = false; }
+        ~PresentScope()
+        {
+            g_dx12PresentInFlight.fetch_sub(1, std::memory_order_release);
+            t_inMenuDxPresent = false;
+        }
     } presentScope;
 
     if (Config::Instance()->OverlayLockPrimaryWindow.value_or_default())

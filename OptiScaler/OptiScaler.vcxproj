@@ -548,6 +548,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="upscalers\dlss\DLSSFeature_Dx12.h" />
     <ClInclude Include="upscalers\dlss\DLSSFeature_VkOn12.h" />
     <ClInclude Include="upscalers\dlss\DLSSFeature_Vk.h" />
+    <ClInclude Include="upscalers\DlssSizeRecovery.h" />
     <ClInclude Include="upscalers\FeatureProvider_Dx11.h" />
     <ClInclude Include="upscalers\FeatureProvider_Dx12.h" />
     <ClInclude Include="upscalers\FeatureProvider_Vk.h" />
@@ -648,6 +649,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_RuntimeImports.h" />
     <ClInclude Include="dlssnr\DlssNr_MenuDepthFadeSection.h" />
     <ClInclude Include="dlssnr\DlssNr_MenuStabilitySection.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuExposureGuardSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuRuntimeGuardsSection.h" />
+    <ClInclude Include="dlssnr\DlssNr_StuttometerBridge.h" />
+    <ClInclude Include="dlssnr\DlssNr_MenuStuttometerSection.h" />
     <ClInclude Include="dlssnr\DlssNr_NativeBlend.h" />
     <ClInclude Include="dlssnr\DlssNr_OwnNr.h" />
     <ClInclude Include="dlssnr\DlssNr_SteadyValue.h" />

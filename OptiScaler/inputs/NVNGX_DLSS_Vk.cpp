@@ -10,6 +10,8 @@
 #include "proxies/NVNGX_Proxy.h"
 
 #include "upscalers/FeatureProvider_Vk.h"
+#include "upscalers/DlssSizeRecovery.h"
+#include "hooks/Vulkan_Hooks.h"
 
 #include <upscaler_time/UpscalerTime_Vk.h>
 
@@ -965,6 +967,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle*
     if (!shutdown)
         LOG_INFO("releasing feature with id {0}", handleId);
 
+    DlssSizeRecovery::Forget(handleId);
+
     if (auto deviceContext = VkContexts[handleId].feature.get(); deviceContext)
     {
         if (deviceContext == State::Instance().currentFeature)
@@ -1008,6 +1012,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
         LOG_ERROR("InCmdList is null!!!");
         return NVSDK_NGX_Result_Fail;
     }
+
+    VulkanHooks::CheckPresentAlive();
 
     auto handleId = InFeatureHandle->Id;
     if (VkContexts[handleId].feature == nullptr) // prevent source api name flicker when dlssg is active
@@ -1073,12 +1079,27 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     deviceContext = VkContexts[handleId].feature.get();
     state.currentFeature = deviceContext;
 
+    const auto backend = deviceContext != nullptr ? deviceContext->GetUpscalerType() : Upscaler::FSR22;
+
     UpscalerTimeVk::UpscaleStart(InCmdList);
 
     auto upscaleResult = deviceContext->Evaluate(InCmdList, InParameters);
 
     if (!upscaleResult)
+    {
+        if (deviceContext->Handle() != nullptr &&
+            DlssSizeRecovery::ConsumeRecreatePending(deviceContext->Handle()->Id))
+        {
+            LOG_WARN("{} rejected render size {}x{}, recreating it at that size (recoveries: {})",
+                     deviceContext->Name(), deviceContext->RenderWidth(), deviceContext->RenderHeight(),
+                     state.dlssSizeRecoveryCount.load(std::memory_order_relaxed));
+            state.newBackend = backend;
+            state.changeBackend[handleId] = true;
+            return NVSDK_NGX_Result_Success;
+        }
+
         ImGui::InsertNotification({ ImGuiToastType::Error, 10000, "Upscaler failed to run!" });
+    }
 
     if ((!upscaleResult || !deviceContext->IsInited()) &&
         Config::Instance()->VulkanUpscaler.value_or_default() != Upscaler::FSR22)
@@ -1103,7 +1124,6 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     // Asked of the live feature rather than of the config: the config is what was requested and the
     // feature is what is actually running, and they differ for a frame after any backend change and
     // permanently after a fallback.
-    const auto backend = deviceContext != nullptr ? deviceContext->GetUpscalerType() : Upscaler::FSR22;
     const bool bridged = backend == Upscaler::XeSS_on12 || backend == Upscaler::FSR21_on12 ||
                          backend == Upscaler::FSR22_on12 || backend == Upscaler::FFX_on12;
 

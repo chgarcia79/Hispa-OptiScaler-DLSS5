@@ -1,9 +1,11 @@
 #include <pch.h>
 
 #include <functional>
+#include <array>
 #include <vector>
 
 #include "IFeature_Dx12.h"
+#include "DlssSizeRecovery.h"
 #include "State.h"
 
 void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
@@ -30,6 +32,10 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
 
     if (result)
     {
+        const auto upscaler = GetUpscalerType();
+        if ((upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD) && Handle() != nullptr)
+            DlssSizeRecovery::RecordCreated(Handle()->Id, RenderWidth(), RenderHeight());
+
         if (!Config::Instance()->OverlayMenu.value_or_default() && (Imgui == nullptr || Imgui.get() == nullptr))
             Imgui = std::make_unique<Menu_Dx12>(Util::GetProcessWindow(), InDevice);
 
@@ -96,11 +102,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     InParameters->Get(NVSDK_NGX_Parameter_Depth, &paramDepth);
 
     // Order is important as that's the order of shader dispatch
-    std::vector<ShaderPass> pipeline;
+    std::array<ShaderPass, 3> pipeline {};
+    size_t pipelineSize = 0;
 
     if (useOutputScaling)
     {
-        pipeline.push_back(
+        pipeline[pipelineSize++] =
             { // Setup
               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
               {
@@ -126,13 +133,13 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                       return false;
                   }
                   return true;
-              } });
+              } };
     }
 
     _actualSharpness = _sharpness;
     if (useRcas)
     {
-        pipeline.push_back(
+        pipeline[pipelineSize++] =
             { // Setup
               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
               {
@@ -193,12 +200,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                       return false;
                   }
                   return true;
-              } });
+              } };
     }
 
     if (Magnifier->ShouldRun())
     {
-        pipeline.push_back(
+        pipeline[pipelineSize++] =
             { // Setup
               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
               {
@@ -220,18 +227,19 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                   Magnifier->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
                   return Magnifier->Dispatch(InCommandList, input, output);
-              } });
+              } };
     }
 
     // Iterate BACKWARDS to establish where each shader needs to pull its input from
     ID3D12Resource* currentTarget = paramOutput;
-    for (auto it = pipeline.rbegin(); it != pipeline.rend(); ++it)
+    for (size_t i = pipelineSize; i-- > 0;)
     {
-        ID3D12Resource* requiredInput = it->Setup(currentTarget);
+        auto& pass = pipeline[i];
+        ID3D12Resource* requiredInput = pass.Setup(currentTarget);
         if (requiredInput)
         {
-            it->outputBuffer = currentTarget;
-            it->inputBuffer = requiredInput;
+            pass.outputBuffer = currentTarget;
+            pass.inputBuffer = requiredInput;
             currentTarget = requiredInput; // Shift the target back for the next previous stage
         }
     }
@@ -245,12 +253,43 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
     UpscalerTime->End(InCommandList);
 
+    const bool isDlssFeature = (upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD);
     if (!evalResult)
+    {
+        // Output points at the first pipeline stage's private buffer while the upscaler runs. On
+        // failure the game must keep seeing its original output resource, just as on every other
+        // exit from this function.
+        InParameters->Set(NVSDK_NGX_Parameter_Output, paramOutput);
+
+        if (isDlssFeature && Handle() != nullptr &&
+            DlssSizeRecovery::TryRequestRecreate(Handle()->Id, RenderWidth(), RenderHeight()))
+        {
+            DlssSizeRecovery::ConsumeRecreatePending(Handle()->Id);
+            LOG_WARN("{} rejected render size {}x{}, recreating it at that size (recoveries: {})", Name(),
+                     RenderWidth(), RenderHeight(),
+                     State::Instance().dlssSizeRecoveryCount.load(std::memory_order_relaxed));
+            State::Instance().newBackend = upscaler;
+            State::Instance().changeBackend[Handle()->Id] = true;
+            return true;
+        }
+
+        static bool said = false;
+        if (!said)
+        {
+            said = true;
+            LOG_ERROR("Upscaler evaluate failed; {} pipeline stage(s) skipped this frame", pipelineSize);
+        }
+
         return false;
+    }
+
+    if (isDlssFeature && Handle() != nullptr)
+        DlssSizeRecovery::OnEvaluateSuccess(Handle()->Id);
 
     // Iterate FORWARDS to execute the shaders in the defined order
-    for (auto& pass : pipeline)
+    for (size_t i = 0; i < pipelineSize; ++i)
     {
+        auto& pass = pipeline[i];
         if (pass.inputBuffer && pass.outputBuffer)
         {
             if (!pass.Dispatch(pass.inputBuffer, pass.outputBuffer))

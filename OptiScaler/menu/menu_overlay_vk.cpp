@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "menu_overlay_base.h"
 #include "menu_overlay_vk.h"
+#include "input/input_system.h"
 
 #include <Util.h>
 #include <Config.h>
@@ -10,6 +11,8 @@
 #include <imgui/imgui_impl_win32.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <vector>
 
 // Vulkan overlay code adopted from here:
@@ -28,7 +31,9 @@ struct ImGui_ImplVulkanH_Frame* _ImVulkan_Frames = VK_NULL_HANDLE;
 static VkSemaphore* _ImVulkan_Semaphores = VK_NULL_HANDLE;
 static VkRenderPass _vkRenderPass = VK_NULL_HANDLE;
 static uint32_t _scImageCount;
+static VkSwapchainKHR _menuSwapchain = VK_NULL_HANDLE; // The swap chain the menu objects were built for
 static ULONG64 _frameCount;
+static uint64_t _drawnFrameCount = 0;
 
 static void SetVkObjectName(VkDevice device, VkInstance instance, VkObjectType objectType, uint64_t objectHandle,
                             const char* name)
@@ -116,17 +121,28 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
     std::vector<VkImage> images;
     _scImageCount = 0;
     if (!GetMenuSwapchainImages(device, *pSwapchain, images))
+    {
+        LOG_ERROR("GetMenuSwapchainImages failed for swapchain");
         return;
+    }
     _scImageCount = static_cast<uint32_t>(images.size());
 
     // Alloc ImGui frame structure/semaphores for every image.
     // For convenience, I am using ImGui_ImplVulkanH_Frame in imgui_impl_vulkan.h
+    // Reallocated for every swap chain, since the image count can change, and zeroed so a creation
+    // step that fails part-way leaves null handles for DestroyVulkanObjects rather than garbage.
     if (!_vulkanObjectsCreated)
     {
-        IM_FREE(_ImVulkan_Frames);
-        IM_FREE(_ImVulkan_Semaphores);
+        if (_ImVulkan_Frames != nullptr)
+            IM_FREE(_ImVulkan_Frames);
+
+        if (_ImVulkan_Semaphores != nullptr)
+            IM_FREE(_ImVulkan_Semaphores);
+
         _ImVulkan_Frames = (ImGui_ImplVulkanH_Frame*) IM_ALLOC(sizeof(ImGui_ImplVulkanH_Frame) * _scImageCount);
         _ImVulkan_Semaphores = (VkSemaphore*) IM_ALLOC(sizeof(VkSemaphore) * _scImageCount);
+        std::memset(_ImVulkan_Frames, 0, sizeof(ImGui_ImplVulkanH_Frame) * _scImageCount);
+        std::memset(_ImVulkan_Semaphores, 0, sizeof(VkSemaphore) * _scImageCount);
     }
 
     // Select queue family.
@@ -444,6 +460,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
         }
     }
 
+    _menuSwapchain = *pSwapchain;
     _vulkanObjectsCreated = true;
     LOG_FUNC_RESULT(_vulkanObjectsCreated);
 }
@@ -499,7 +516,8 @@ void MenuOverlayVk::DestroyVulkanObjects(bool shutdown)
             fd->BackbufferView = VK_NULL_HANDLE;
         }
 
-        if (fd->BackbufferView != VK_NULL_HANDLE)
+        // Was previously testing BackbufferView twice, leaking framebuffers on every swap chain recreation.
+        if (fd->Framebuffer != VK_NULL_HANDLE)
         {
             vkDestroyFramebuffer(_ImVulkan_Info.Device, fd->Framebuffer, VK_NULL_HANDLE);
             fd->Framebuffer = VK_NULL_HANDLE;
@@ -517,10 +535,46 @@ void MenuOverlayVk::DestroyVulkanObjects(bool shutdown)
     _ImVulkan_Frames = nullptr;
     _ImVulkan_Semaphores = nullptr;
     _scImageCount = 0;
+    _menuSwapchain = VK_NULL_HANDLE;
     _vulkanObjectsCreated = false;
     _ImVulkan_Info = {};
 
     _vkCleanMutex.unlock();
+}
+
+// An open menu blocks the game's input. If it cannot be drawn continuously for >= watchdog ms,
+// close it automatically to return mouse & keyboard input to the game.
+static bool SkipMenuFrame(const char* reason)
+{
+    static std::chrono::steady_clock::time_point firstSkip;
+    static uint64_t drawnFrameAtFirstSkip = UINT64_MAX;
+
+    if (!MenuOverlayBase::IsInited() || !MenuOverlayBase::IsVisible())
+    {
+        drawnFrameAtFirstSkip = UINT64_MAX;
+        return true;
+    }
+
+    const int watchdogMs = (std::clamp)(Config::Instance()->VulkanMenuDrawWatchdogMs.value_or_default(), 200, 2000);
+    const auto now = std::chrono::steady_clock::now();
+
+    if (drawnFrameAtFirstSkip != _drawnFrameCount)
+    {
+        // Something was drawn since the last skip
+        drawnFrameAtFirstSkip = _drawnFrameCount;
+        firstSkip = now;
+    }
+    else if (now - firstSkip >= std::chrono::milliseconds(watchdogMs))
+    {
+        const auto trips = State::Instance().vulkanMenuWatchdogTrips.fetch_add(1, std::memory_order_relaxed) + 1;
+        LOG_WARN("menu is open but cannot be drawn for {} ms ({}), closing it to return input (watchdog trips: {})",
+                 watchdogMs, reason, trips);
+        MenuOverlayBase::HideMenu();
+        OptiInput::SetMenuVisible(false);
+        drawnFrameAtFirstSkip = UINT64_MAX;
+    }
+
+    return true;
 }
 
 bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
@@ -528,7 +582,7 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
     LOG_FUNC();
 
     if (!_vulkanObjectsCreated)
-        return true;
+        return SkipMenuFrame("no menu objects");
 
     if (!MenuOverlayBase::IsInited() || _ImVulkan_Info.Device == VK_NULL_HANDLE)
         return true;
@@ -536,8 +590,22 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
     if (pPresentInfo->swapchainCount == 0)
         return false;
 
+    // Image indices only mean something within their own swap chain
+    if (pPresentInfo->pSwapchains == nullptr || pPresentInfo->pSwapchains[0] != _menuSwapchain)
+    {
+        static VkSwapchainKHR reported = VK_NULL_HANDLE;
+        if (pPresentInfo->pSwapchains != nullptr && reported != pPresentInfo->pSwapchains[0])
+        {
+            reported = pPresentInfo->pSwapchains[0];
+            LOG_WARN("presenting swapchain {:X}, but the menu was built for {:X}", (UINT64) reported,
+                     (UINT64) _menuSwapchain);
+        }
+
+        return SkipMenuFrame("unknown swapchain");
+    }
+
     if (_scImageCount < 2 || pPresentInfo->pImageIndices == nullptr || pPresentInfo->pImageIndices[0] >= _scImageCount)
-        return true;
+        return SkipMenuFrame("image index out of range");
 
     // std::lock_guard<std::mutex> lock(_vkPresentMutex);
     LOG_DEBUG("rendering menu, swapchain count: {0}", pPresentInfo->swapchainCount);
@@ -561,10 +629,29 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
             if (State::Instance().delayMenuRenderBy == 0)
             {
                 uint32_t idx = pPresentInfo->pImageIndices[0];
+                if (idx >= _scImageCount || _ImVulkan_Frames == nullptr ||
+                    _ImVulkan_Frames[idx].Fence == VK_NULL_HANDLE)
+                {
+                    ImGui::Render();
+                    return SkipMenuFrame("missing menu fence");
+                }
+
                 ImGui_ImplVulkanH_Frame* fd = &_ImVulkan_Frames[idx];
 
-                vkWaitForFences(_ImVulkan_Info.Device, 1, &fd->Fence, VK_TRUE, UINT64_MAX);
-                vkResetFences(_ImVulkan_Info.Device, 1, &fd->Fence);
+                // Bounded wait: an unbounded wait froze the present thread forever if a fence stayed unsignalled.
+                constexpr uint64_t kMenuFenceTimeoutNs = 2'000'000'000ull;
+                const auto waitResult =
+                    vkWaitForFences(_ImVulkan_Info.Device, 1, &fd->Fence, VK_TRUE, kMenuFenceTimeoutNs);
+                if (waitResult != VK_SUCCESS)
+                {
+                    static unsigned int reported = 0;
+                    if (reported++ < 5)
+                        LOG_ERROR("Menu fence wait for image {} returned {:X}; skipping the menu this frame", idx,
+                                  (UINT) waitResult);
+
+                    ImGui::Render();
+                    return SkipMenuFrame("menu fence timeout");
+                }
 
                 {
                     vkResetCommandPool(_ImVulkan_Info.Device, fd->CommandPool, 0);
@@ -589,42 +676,63 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
 
                 // Submit command buffer
                 vkCmdEndRenderPass(fd->CommandBuffer);
+                // Failures below present the game's frame without the menu rather than dropping the present
+                // and leaving the game's wait semaphores unconsumed.
                 auto ecbResult = vkEndCommandBuffer(fd->CommandBuffer);
                 if (ecbResult != VK_SUCCESS)
                 {
-                    LOG_ERROR("vkQueueSubmit error: {0:X}", (UINT) ecbResult);
-                    return false;
+                    LOG_ERROR("vkEndCommandBuffer error: {0:X}", (UINT) ecbResult);
+                    return SkipMenuFrame("vkEndCommandBuffer failed");
                 }
 
                 // Submit queue and semaphores
                 LOG_DEBUG("waitSemaphoreCount: {0}", pPresentInfo->waitSemaphoreCount);
-                VkPipelineStageFlags waitStages[8] = { VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT };
+                std::vector<VkPipelineStageFlags> waitStages(
+                    pPresentInfo->waitSemaphoreCount,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
                 VkSubmitInfo submit_info = {};
                 submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 submit_info.commandBufferCount = 1;
                 submit_info.pCommandBuffers = &fd->CommandBuffer;
-                submit_info.pWaitDstStageMask = waitStages;
+                submit_info.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
                 submit_info.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
                 submit_info.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
                 submit_info.signalSemaphoreCount = 1;
                 submit_info.pSignalSemaphores = &_ImVulkan_Semaphores[semaphoreIndex];
 
+                // Reset only immediately before the submit that will signal it.
+                vkResetFences(_ImVulkan_Info.Device, 1, &fd->Fence);
+
                 auto qResult = vkQueueSubmit(_ImVulkan_Info.Queue, 1, &submit_info, fd->Fence);
                 if (qResult != VK_SUCCESS)
                 {
                     LOG_ERROR("vkQueueSubmit error: {0:X}", (UINT) qResult);
-                    return false;
+
+                    // Replace the unsignalled fence with a signalled one so the next frame cannot block.
+                    vkDestroyFence(_ImVulkan_Info.Device, fd->Fence, VK_NULL_HANDLE);
+                    fd->Fence = VK_NULL_HANDLE;
+                    VkFenceCreateInfo fenceInfo = {};
+                    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+                    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+                    vkCreateFence(_ImVulkan_Info.Device, &fenceInfo, VK_NULL_HANDLE, &fd->Fence);
+                    return SkipMenuFrame("vkQueueSubmit failed");
                 }
 
                 pPresentInfo->waitSemaphoreCount = 1;
                 pPresentInfo->pWaitSemaphores = &_ImVulkan_Semaphores[semaphoreIndex];
+                _drawnFrameCount++;
             }
             else
             {
                 // To make RenderMenu happy as it expects this
                 ImGui::Render();
+                _drawnFrameCount++;
             }
+        }
+        else
+        {
+            _drawnFrameCount++;
         }
     }
 

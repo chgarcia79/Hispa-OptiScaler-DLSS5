@@ -4,14 +4,27 @@
 #include "DlssNr_ExposureScanGate.h"
 
 #include <Config.h>
+#include <State.h>
 #include <shaders/dlssnr/DlssNr_MipSubresource.h>
 #include <Util.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 namespace DlssNr
 {
@@ -44,9 +57,14 @@ constexpr unsigned int kStride = 512;
 // zeroed buffer nobody has written yet -- Nioh 3 offers all four, including one holding 1000000.
 constexpr float kFloor = 1e-6f;
 constexpr float kCeiling = 1e4f;
+constexpr size_t kMaxCommittedTracked = 65536;
+constexpr unsigned long long kStuckRetireFrames = 64;
+constexpr auto kShortLivedWindow = std::chrono::seconds(2);
+constexpr auto kChurnRollingWindow = std::chrono::seconds(10);
 
 struct Tracked
 {
+    uint64_t id = 0;
     ID3D12Resource* resource = nullptr;
     std::string shape;
     bool isBuffer = false;
@@ -59,21 +77,216 @@ struct Tracked
     unsigned int reads = 0;
     unsigned int inRange = 0;   // reads that could plausibly be an exposure
     bool moves = false;
+
+    std::chrono::steady_clock::time_point adoptedAt {};
+    uint64_t lastCopyFenceValue = 0;
+    unsigned long long lastCopyFrame = 0;
+};
+
+struct RetiredResource
+{
+    ID3D12Resource* resource = nullptr;
+    uint64_t fenceValue = 0;
+    unsigned long long frame = 0;
 };
 
 struct ScanState
 {
     unsigned int examined = 0;
+    uint64_t nextCandidateId = 1;
     std::vector<Tracked> tracked;
     ID3D12Resource* readback[kSlots] = {};
+    uint64_t readbackId[kSlots][kMaxCandidates] = {};
     unsigned long long frames = 0;
     const char* status = "not started";
     bool complained = false;
     unsigned int nearMissLogged = 0;   // bounded diagnostic; see NoteResource
+
+    ID3D12Fence* retireFence = nullptr;
+    ID3D12Device* retireFenceDevice = nullptr;
+    uint64_t nextFenceValue = 0;
+    uint64_t lastSignaledFenceValue = 0;
+    std::vector<RetiredResource> retiring;
+
+    std::unordered_set<const void*> committedResources;
+    std::unordered_map<const void*, std::chrono::steady_clock::time_point> adoptedAt;
+    std::deque<std::chrono::steady_clock::time_point> recentFreedTimes;
 };
 
 ScanState g_scan;
 std::mutex g_scanMutex;
+std::vector<AnchorPoint> g_anchors;   // guarded by g_scanMutex, kept sorted by scan ascending
+
+std::atomic<uint32_t> s_skippedPlacedCount { 0 };
+std::atomic<uint32_t> s_recentFreedCount { 0 };
+std::atomic<bool> s_churnAborted { false };
+
+void ReleaseResourcesUnlocked(std::vector<ID3D12Resource*>& resources)
+{
+    for (ID3D12Resource* res : resources)
+    {
+        if (res != nullptr)
+            res->Release();
+    }
+
+    resources.clear();
+}
+
+void EnsureRetireFence(ID3D12Device* device)
+{
+    if (device == nullptr)
+        return;
+
+    bool needsCreate = false;
+    {
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        needsCreate = (g_scan.retireFence == nullptr || g_scan.retireFenceDevice != device);
+    }
+
+    if (!needsCreate)
+        return;
+
+    ID3D12Fence* newFence = nullptr;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&newFence))) || newFence == nullptr)
+        return;
+
+    ID3D12Fence* oldFence = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        oldFence = g_scan.retireFence;
+        g_scan.retireFence = newFence;
+        g_scan.retireFenceDevice = device;
+        g_scan.nextFenceValue = 0;
+        g_scan.lastSignaledFenceValue = 0;
+    }
+
+    if (oldFence != nullptr)
+        oldFence->Release();
+}
+
+void SignalRetireFenceLocked(uint64_t valueToSignal)
+{
+    ID3D12CommandQueue* queue = State::Instance().currentCommandQueue;
+    if (g_scan.retireFence == nullptr || queue == nullptr || valueToSignal == 0)
+        return;
+
+    if (SUCCEEDED(queue->Signal(g_scan.retireFence, valueToSignal)))
+        g_scan.lastSignaledFenceValue = valueToSignal;
+}
+
+void QueueRetireLocked(ID3D12Resource* resource, uint64_t fenceValue, unsigned long long frame)
+{
+    if (resource == nullptr)
+        return;
+
+    const uint64_t targetFence = std::max(fenceValue, g_scan.lastSignaledFenceValue);
+    g_scan.retiring.push_back({ resource, targetFence, frame });
+}
+
+void CollectCompletedRetiredLocked(bool forceAll, std::vector<ID3D12Resource*>& outRelease)
+{
+    if (g_scan.retiring.empty())
+        return;
+
+    const uint64_t completed =
+        (g_scan.retireFence != nullptr) ? g_scan.retireFence->GetCompletedValue() : 0ull;
+    const bool deviceRemoved = (g_scan.retireFence != nullptr && completed == UINT64_MAX);
+
+    for (auto it = g_scan.retiring.begin(); it != g_scan.retiring.end();)
+    {
+        const bool frameElapsed = (g_scan.frames >= it->frame + kSlots);
+        const bool fenceDone = (g_scan.retireFence != nullptr && !deviceRemoved && it->fenceValue > 0 &&
+                                completed >= it->fenceValue);
+        const bool noFenceFallback = (g_scan.retireFence == nullptr || it->fenceValue == 0) && frameElapsed;
+        const bool stuckFallback = (g_scan.frames >= it->frame + kStuckRetireFrames);
+
+        if (forceAll || deviceRemoved || (fenceDone && frameElapsed) || noFenceFallback || stuckFallback)
+        {
+            if (it->resource != nullptr)
+                outRelease.push_back(it->resource);
+            it = g_scan.retiring.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void WaitBrieflyForRetireFence(ID3D12Fence* fence, uint64_t targetValue)
+{
+    if (fence == nullptr || targetValue == 0)
+        return;
+
+    const uint64_t completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX || completed >= targetValue)
+        return;
+
+    HANDLE localEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (localEvent != nullptr)
+    {
+        if (SUCCEEDED(fence->SetEventOnCompletion(targetValue, localEvent)))
+            WaitForSingleObject(localEvent, 50);
+        CloseHandle(localEvent);
+    }
+}
+
+void PruneRecentFreedLocked(std::chrono::steady_clock::time_point now)
+{
+    while (!g_scan.recentFreedTimes.empty() && (now - g_scan.recentFreedTimes.front()) > kChurnRollingWindow)
+        g_scan.recentFreedTimes.pop_front();
+
+    s_recentFreedCount.store(static_cast<uint32_t>(g_scan.recentFreedTimes.size()), std::memory_order_relaxed);
+}
+
+void TriggerChurnAbortLocked(int churnLimit)
+{
+    s_churnAborted.store(true, std::memory_order_release);
+    g_scan.status = "aborted by churn guard (high transient resource churn)";
+
+    int keepAnchoredIdx = -1;
+    if (!g_anchors.empty())
+    {
+        float bestRatio = 0.0f;
+        for (size_t i = 0; i < g_scan.tracked.size(); ++i)
+        {
+            const Tracked& t = g_scan.tracked[i];
+            if (t.resource == nullptr || !t.moves || t.lowest <= kFloor)
+                continue;
+
+            const float ratio = t.highest / t.lowest;
+            if (ratio > bestRatio)
+            {
+                bestRatio = ratio;
+                keepAnchoredIdx = static_cast<int>(i);
+            }
+        }
+    }
+
+    std::vector<Tracked> kept;
+    for (size_t i = 0; i < g_scan.tracked.size(); ++i)
+    {
+        Tracked& t = g_scan.tracked[i];
+        if (static_cast<int>(i) == keepAnchoredIdx)
+        {
+            kept.push_back(t);
+            continue;
+        }
+
+        QueueRetireLocked(t.resource, t.lastCopyFenceValue, t.lastCopyFrame);
+    }
+
+    g_scan.tracked = std::move(kept);
+    g_scan.complained = false;
+
+    if (!g_scan.retiring.empty())
+        SignalRetireFenceLocked(++g_scan.nextFenceValue);
+
+    LOG_WARN("DLSS-NR exposure scan: churn guard aborted scan ({} short-lived frees in 10s > limit {}); "
+             "retired non-anchored candidates, preserved {} anchor(s)",
+             static_cast<unsigned int>(g_scan.recentFreedTimes.size()), churnLimit,
+             static_cast<unsigned int>(g_anchors.size()));
+}
 
 // Formats an exposure could plausibly be in: floating point, one or two channels.
 //
@@ -196,10 +409,21 @@ bool EnsureReadback(ID3D12Device* device)
 // to want: watching the scan in a game that supplies a REAL exposure, so the two can be
 // compared in the log. That is validation work, not a control, and it does not belong in a
 // panel.
+bool ExplicitScanRequested()
+{
+    auto* cfg = Config::Instance();
+    return cfg->DlssNrWhitePointSource.value_or_default() == 2 ||
+           cfg->DlssNrScanExposure.value_or_default();
+}
+
 bool Wanted()
 {
-    return Config::Instance()->DlssNrWhitePointSource.value_or_default() == 2 ||
-           Config::Instance()->DlssNrScanExposure.value_or_default();
+    auto* cfg = Config::Instance();
+    const bool nrEnabled = cfg->DlssNrEnabled.value_or_default();
+    const bool explicitScan = ExplicitScanRequested();
+    const bool autoWhitePoint = cfg->DlssNrWhitePointSource.value_or_default() == 1;
+    const bool autoSearch = cfg->DlssNrAutoExposureSearch.value_or_default();
+    return DlssNrExposureScanGate::Wanted(nrEnabled, explicitScan, autoWhitePoint, autoSearch);
 }
 
 } // namespace
@@ -283,21 +507,93 @@ void Adopt(ID3D12Resource* resource, const std::string& shape, unsigned int byte
     }
 
     Tracked t;
+    t.id = g_scan.nextCandidateId++;
     t.resource = resource;
     t.shape = shape;
     t.isBuffer = isBuffer;
     t.bytes = bytes;
     t.texFormat = texFormat;
+    t.adoptedAt = std::chrono::steady_clock::now();
     resource->AddRef();
 
+    g_scan.adoptedAt[static_cast<const void*>(resource)] = t.adoptedAt;
     g_scan.tracked.push_back(t);
 
     LOG_INFO("DLSS-NR exposure scan: candidate {} -- {}", g_scan.tracked.size(), shape);
 }
 
+void MarkCommittedResource(ID3D12Resource* resource)
+{
+    if (resource == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> lock(g_scanMutex);
+    if (g_scan.committedResources.size() >= kMaxCommittedTracked)
+        g_scan.committedResources.clear();
+
+    g_scan.committedResources.insert(static_cast<const void*>(resource));
+}
+
+void NoteResourceDestroyed(ID3D12Resource* resource)
+{
+    if (resource == nullptr)
+        return;
+
+    std::vector<ID3D12Resource*> toRelease;
+    {
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        const void* key = static_cast<const void*>(resource);
+        g_scan.committedResources.erase(key);
+
+        const auto now = std::chrono::steady_clock::now();
+        bool wasTracked = false;
+        std::chrono::steady_clock::time_point adoptedTime {};
+
+        for (auto it = g_scan.tracked.begin(); it != g_scan.tracked.end(); ++it)
+        {
+            if (it->resource == resource)
+            {
+                wasTracked = true;
+                adoptedTime = it->adoptedAt;
+                QueueRetireLocked(it->resource, it->lastCopyFenceValue, it->lastCopyFrame);
+                g_scan.tracked.erase(it);
+                break;
+            }
+        }
+
+        if (auto mapIt = g_scan.adoptedAt.find(key); mapIt != g_scan.adoptedAt.end())
+        {
+            if (!wasTracked)
+            {
+                wasTracked = true;
+                adoptedTime = mapIt->second;
+            }
+            g_scan.adoptedAt.erase(mapIt);
+        }
+
+        if (wasTracked && adoptedTime.time_since_epoch().count() != 0 && (now - adoptedTime) <= kShortLivedWindow)
+        {
+            g_scan.recentFreedTimes.push_back(now);
+            PruneRecentFreedLocked(now);
+
+            const bool churnGuard = Config::Instance()->DlssNrExposureChurnGuard.value_or_default();
+            const int churnLimit = std::clamp(Config::Instance()->DlssNrExposureChurnLimit.value_or_default(), 32, 512);
+            if (churnGuard && !s_churnAborted.load(std::memory_order_relaxed) &&
+                static_cast<int>(g_scan.recentFreedTimes.size()) > churnLimit)
+            {
+                TriggerChurnAbortLocked(churnLimit);
+            }
+        }
+
+        CollectCompletedRetiredLocked(false, toRelease);
+    }
+
+    ReleaseResourcesUnlocked(toRelease);
+}
+
 void NoteResource(const D3D12_RESOURCE_DESC* desc, ID3D12Resource* resource)
 {
-    if (!DlssNrExposureScanGate::Wanted(Config::Instance()->DlssNrEnabled.value_or_default(), Wanted()))
+    if (!Wanted() || s_churnAborted.load(std::memory_order_acquire))
         return;
 
     if (desc == nullptr || resource == nullptr)
@@ -309,6 +605,9 @@ void NoteResource(const D3D12_RESOURCE_DESC* desc, ID3D12Resource* resource)
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 
     std::lock_guard<std::mutex> lock(g_scanMutex);
+    if (s_churnAborted.load(std::memory_order_relaxed))
+        return;
+
     g_scan.examined++;
 
     if (!LooksLikeANumber(*desc, &shape, &bytes, &isBuffer, &fmt))
@@ -330,6 +629,13 @@ void NoteResource(const D3D12_RESOURCE_DESC* desc, ID3D12Resource* resource)
         return;
     }
 
+    if (Config::Instance()->DlssNrExposureCommittedOnly.value_or_default() &&
+        g_scan.committedResources.find(static_cast<const void*>(resource)) == g_scan.committedResources.end())
+    {
+        s_skippedPlacedCount.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     Adopt(resource, shape, bytes, isBuffer, fmt);
 }
 
@@ -341,17 +647,7 @@ unsigned int Examined()
 
 void NoteUav(ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc)
 {
-    // Deliberately NOT gated on the scan setting, and that was a real bug rather than a nicety.
-    //
-    // An engine creates its eye adaptation view once, when it builds its render targets, which is
-    // long before anybody opens a menu and ticks a box. Gating the recording meant every candidate
-    // was thrown away before the scan could want it, and the readout then said "nothing matched
-    // yet -- play for a few seconds", which is advice that could never come true no matter how long
-    // anyone played.
-    //
-    // Recording is a resource description and a pointer. What is genuinely risky -- reading a buffer
-    // the game owns, on an assumption about its state -- lives in Tick, and that is still gated.
-    if (!Config::Instance()->DlssNrEnabled.value_or_default())
+    if (!Wanted() || s_churnAborted.load(std::memory_order_acquire))
         return;
 
     if (resource == nullptr)
@@ -365,10 +661,20 @@ void NoteUav(ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 
     std::lock_guard<std::mutex> lock(g_scanMutex);
+    if (s_churnAborted.load(std::memory_order_relaxed))
+        return;
+
     g_scan.examined++;
 
     if (!LooksLikeANumber(rd, &shape, &bytes, &isBuffer, &fmt))
         return;
+
+    if (Config::Instance()->DlssNrExposureCommittedOnly.value_or_default() &&
+        g_scan.committedResources.find(static_cast<const void*>(resource)) == g_scan.committedResources.end())
+    {
+        s_skippedPlacedCount.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 
     Adopt(resource, shape, bytes, isBuffer, fmt);
 }
@@ -377,8 +683,35 @@ void Tick(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList)
 {
     if (!Wanted())
     {
-        if (!g_scan.tracked.empty())
-            ReleaseTrackedResources();
+        std::vector<ID3D12Resource*> toRelease;
+        {
+            std::lock_guard<std::mutex> lock(g_scanMutex);
+            if (!g_scan.tracked.empty())
+            {
+                for (Tracked& t : g_scan.tracked)
+                    QueueRetireLocked(t.resource, t.lastCopyFenceValue, t.lastCopyFrame);
+                g_scan.tracked.clear();
+                g_scan.complained = false;
+                SignalRetireFenceLocked(++g_scan.nextFenceValue);
+            }
+            if (!g_scan.retiring.empty())
+                g_scan.frames++;
+            CollectCompletedRetiredLocked(false, toRelease);
+        }
+        ReleaseResourcesUnlocked(toRelease);
+        return;
+    }
+
+    if (s_churnAborted.load(std::memory_order_acquire))
+    {
+        std::vector<ID3D12Resource*> toRelease;
+        {
+            std::lock_guard<std::mutex> lock(g_scanMutex);
+            if (!g_scan.retiring.empty())
+                g_scan.frames++;
+            CollectCompletedRetiredLocked(false, toRelease);
+        }
+        ReleaseResourcesUnlocked(toRelease);
         return;
     }
 
@@ -392,177 +725,168 @@ void Tick(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList)
     if (!EnsureReadback(device))
         return;
 
-    std::lock_guard<std::mutex> lock(g_scanMutex);
+    EnsureRetireFence(device);
 
-    if (g_scan.tracked.empty())
+    std::vector<ID3D12Resource*> toRelease;
     {
-        g_scan.status = "no buffer in this game is shaped like an exposure";
-        return;
-    }
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        CollectCompletedRetiredLocked(false, toRelease);
 
-    // Read the slot written four frames ago before overwriting it. Retired by now, so this reads
-    // mapped memory rather than waiting on the GPU.
-    if (g_scan.frames >= kSlots)
-    {
-        ID3D12Resource* old = g_scan.readback[g_scan.frames % kSlots];
-        void* mapped = nullptr;
-        D3D12_RANGE range { 0, kStride * kMaxCandidates };
-
-        if (old != nullptr && SUCCEEDED(old->Map(0, &range, &mapped)) && mapped != nullptr)
+        if (g_scan.tracked.empty())
         {
-            const unsigned char* base = (const unsigned char*) mapped;
-
-            for (size_t i = 0; i < g_scan.tracked.size(); ++i)
-            {
-                Tracked& t = g_scan.tracked[i];
-                const unsigned char* at = base + i * kStride;
-
-                float value = 0.0f;
-
-                if (t.bytes == 2)
-                {
-                    uint16_t half = 0;
-                    std::memcpy(&half, at, sizeof(half));
-                    value = HalfToFloat(half);
-                }
-                else
-                {
-                    std::memcpy(&value, at, sizeof(value));
-                }
-
-                if (!std::isfinite(value))
-                    continue;
-
-                // Only values that could BE an exposure are allowed into the range, and this is
-                // the whole of "8 watching, none moving" never changing.
-                //
-                // A buffer is usually zero the first time it is read -- created but not yet
-                // written, or read a frame before the game fills it. That zero became `lowest`,
-                // and since movement is a ratio guarded by `lowest > kFloor`, one early zero
-                // disqualified that candidate for the rest of the session however the light
-                // changed. The range has to be built from plausible samples, not from whichever
-                // sample happened to be first.
-                if (value <= kFloor || value >= kCeiling)
-                {
-                    t.latest = value;
-                    t.reads++;
-                    continue;
-                }
-
-                if (t.inRange == 0)
-                {
-                    t.lowest = value;
-                    t.highest = value;
-                }
-                else
-                {
-                    t.lowest = std::min(t.lowest, value);
-                    t.highest = std::max(t.highest, value);
-                }
-
-                t.inRange++;
-
-                // "Moves" is the whole point of the readout, and the first version of this test
-                // was wrong in a way that mattered: a spread of ten percent of the highest value
-                // seen is a threshold of zero when the highest value seen is zero, so three buffers
-                // sitting at 0.00000 with float noise around them all reported MOVES.
-                //
-                // Ratios, not differences, and only over values that could be an exposure at all.
-                // An exposure is positive, is not a thousandth of a thousandth, and does not sit at
-                // a million. Nioh 3's real one runs 0.0019 to 0.616 -- a factor of three hundred --
-                // so a quarter is a low bar that noise cannot reach.
-                if (t.inRange > 1 && t.highest > t.lowest * 1.25f)
-                    t.moves = true;
-
-                t.latest = value;
-                t.reads++;
-            }
-
-            D3D12_RANGE nothingWritten { 0, 0 };
-            old->Unmap(0, &nothingWritten);
-        }
-    }
-
-    // Periodic movement readout. The menu's Advanced panel shows which candidate tracks the light, but
-    // the log did not -- so a game the scan is being taught (Cyberpunk) could not be cracked from a log
-    // alone. Every ~300 frames, name the candidates that MOVE and their travel: the exposure is the one
-    // that swings widely between bright and dark. Throttled, and only while the scan is wanted.
-    if (g_scan.frames > 0 && g_scan.frames % 300 == 0)
-    {
-        unsigned int movers = 0;
-
-        for (size_t i = 0; i < g_scan.tracked.size(); ++i)
-        {
-            const Tracked& t = g_scan.tracked[i];
-
-            if (!t.moves)
-                continue;
-
-            movers++;
-            LOG_INFO("DLSS-NR scan mover: candidate {} ({}) range {:.5f}..{:.5f} (x{:.1f}), latest {:.5f}",
-                     (unsigned int) (i + 1), t.shape, t.lowest, t.highest,
-                     t.lowest > kFloor ? t.highest / t.lowest : 0.0f, t.latest);
-        }
-
-        if (movers == 0)
-            LOG_INFO("DLSS-NR scan: {} candidates tracked, none moving yet -- go between bright and dark",
-                     (unsigned int) g_scan.tracked.size());
-    }
-
-    ID3D12Resource* dst = g_scan.readback[g_scan.frames % kSlots];
-
-    if (dst == nullptr)
-        return;
-
-    // The state a candidate is in is the game's business and nothing here has a contract about it.
-    //
-    // UNORDERED_ACCESS is the assumption, and it is the reasonable one: every candidate got here by
-    // having an unordered access view created on it, which is what a compute shader writes through,
-    // and an eye adaptation buffer is written every frame and read by the next pass. It is still an
-    // assumption, which is why the whole scan is behind a setting that is off by default -- getting
-    // this wrong on someone's machine costs them a frame or a device, and nobody who has not asked
-    // for the scan should be exposed to that.
-    for (size_t i = 0; i < g_scan.tracked.size(); ++i)
-    {
-        Tracked& t = g_scan.tracked[i];
-
-        if (t.resource == nullptr)
-            continue;
-
-        Barrier(cmdList, t.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE);
-
-        if (t.isBuffer)
-        {
-            cmdList->CopyBufferRegion(dst, i * kStride, t.resource, 0, t.bytes);
+            g_scan.status = "no buffer in this game is shaped like an exposure";
         }
         else
         {
-            D3D12_TEXTURE_COPY_LOCATION src {};
-            src.pResource = t.resource;
-            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            src.SubresourceIndex = 0;
+            // Read the slot written four frames ago before overwriting it. Retired by now, so this reads
+            // mapped memory rather than waiting on the GPU.
+            const unsigned int slotIdx = static_cast<unsigned int>(g_scan.frames % kSlots);
+            if (g_scan.frames >= kSlots)
+            {
+                ID3D12Resource* old = g_scan.readback[slotIdx];
+                void* mapped = nullptr;
+                D3D12_RANGE range { 0, kStride * kMaxCandidates };
 
-            D3D12_TEXTURE_COPY_LOCATION to {};
-            to.pResource = dst;
-            to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            to.PlacedFootprint.Offset = i * kStride;
-            to.PlacedFootprint.Footprint.Format = t.texFormat;
-            to.PlacedFootprint.Footprint.Width = 1;
-            to.PlacedFootprint.Footprint.Height = 1;
-            to.PlacedFootprint.Footprint.Depth = 1;
-            to.PlacedFootprint.Footprint.RowPitch = 256;
+                if (old != nullptr && SUCCEEDED(old->Map(0, &range, &mapped)) && mapped != nullptr)
+                {
+                    const unsigned char* base = (const unsigned char*) mapped;
 
-            D3D12_BOX one { 0, 0, 0, 1, 1, 1 };
-            cmdList->CopyTextureRegion(&to, 0, 0, 0, &src, &one);
+                    for (size_t i = 0; i < g_scan.tracked.size(); ++i)
+                    {
+                        Tracked& t = g_scan.tracked[i];
+                        if (t.id == 0 || g_scan.readbackId[slotIdx][i] != t.id)
+                            continue;
+
+                        const unsigned char* at = base + i * kStride;
+
+                        float value = 0.0f;
+
+                        if (t.bytes == 2)
+                        {
+                            uint16_t half = 0;
+                            std::memcpy(&half, at, sizeof(half));
+                            value = HalfToFloat(half);
+                        }
+                        else
+                        {
+                            std::memcpy(&value, at, sizeof(value));
+                        }
+
+                        if (!std::isfinite(value))
+                            continue;
+
+                        if (value <= kFloor || value >= kCeiling)
+                        {
+                            t.latest = value;
+                            t.reads++;
+                            continue;
+                        }
+
+                        if (t.inRange == 0)
+                        {
+                            t.lowest = value;
+                            t.highest = value;
+                        }
+                        else
+                        {
+                            t.lowest = std::min(t.lowest, value);
+                            t.highest = std::max(t.highest, value);
+                        }
+
+                        t.inRange++;
+
+                        if (t.inRange > 1 && t.highest > t.lowest * 1.25f)
+                            t.moves = true;
+
+                        t.latest = value;
+                        t.reads++;
+                    }
+
+                    D3D12_RANGE nothingWritten { 0, 0 };
+                    old->Unmap(0, &nothingWritten);
+                }
+            }
+
+            if (g_scan.frames > 0 && g_scan.frames % 300 == 0)
+            {
+                unsigned int movers = 0;
+
+                for (size_t i = 0; i < g_scan.tracked.size(); ++i)
+                {
+                    const Tracked& t = g_scan.tracked[i];
+
+                    if (!t.moves)
+                        continue;
+
+                    movers++;
+                    LOG_INFO("DLSS-NR scan mover: candidate {} ({}) range {:.5f}..{:.5f} (x{:.1f}), latest {:.5f}",
+                             (unsigned int) (i + 1), t.shape, t.lowest, t.highest,
+                             t.lowest > kFloor ? t.highest / t.lowest : 0.0f, t.latest);
+                }
+
+                if (movers == 0)
+                    LOG_INFO("DLSS-NR scan: {} candidates tracked, none moving yet -- go between bright and dark",
+                             (unsigned int) g_scan.tracked.size());
+            }
+
+            ID3D12Resource* dst = g_scan.readback[slotIdx];
+
+            if (dst != nullptr)
+            {
+                std::memset(g_scan.readbackId[slotIdx], 0, sizeof(g_scan.readbackId[slotIdx]));
+                const uint64_t copyFence = ++g_scan.nextFenceValue;
+
+                for (size_t i = 0; i < g_scan.tracked.size(); ++i)
+                {
+                    Tracked& t = g_scan.tracked[i];
+
+                    if (t.resource == nullptr)
+                        continue;
+
+                    Barrier(cmdList, t.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+                    if (t.isBuffer)
+                    {
+                        cmdList->CopyBufferRegion(dst, i * kStride, t.resource, 0, t.bytes);
+                    }
+                    else
+                    {
+                        D3D12_TEXTURE_COPY_LOCATION src {};
+                        src.pResource = t.resource;
+                        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                        src.SubresourceIndex = 0;
+
+                        D3D12_TEXTURE_COPY_LOCATION to {};
+                        to.pResource = dst;
+                        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                        to.PlacedFootprint.Offset = i * kStride;
+                        to.PlacedFootprint.Footprint.Format = t.texFormat;
+                        to.PlacedFootprint.Footprint.Width = 1;
+                        to.PlacedFootprint.Footprint.Height = 1;
+                        to.PlacedFootprint.Footprint.Depth = 1;
+                        to.PlacedFootprint.Footprint.RowPitch = 256;
+
+                        D3D12_BOX one { 0, 0, 0, 1, 1, 1 };
+                        cmdList->CopyTextureRegion(&to, 0, 0, 0, &src, &one);
+                    }
+
+                    Barrier(cmdList, t.resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                    g_scan.readbackId[slotIdx][i] = t.id;
+                    t.lastCopyFenceValue = copyFence;
+                    t.lastCopyFrame = g_scan.frames;
+                }
+
+                SignalRetireFenceLocked(copyFence);
+                g_scan.frames++;
+                g_scan.status = "";
+            }
         }
-
-        Barrier(cmdList, t.resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
-    g_scan.frames++;
-    g_scan.status = "";
+    ReleaseResourcesUnlocked(toRelease);
 }
 
 // How many frames of watching without movement before saying so. At sixty frames a second this is
@@ -574,6 +898,9 @@ Verdict Where()
 {
     if (!Wanted())
         return Verdict::Off;
+
+    if (s_churnAborted.load(std::memory_order_acquire))
+        return Verdict::Churned;
 
     std::lock_guard<std::mutex> lock(g_scanMutex);
 
@@ -668,6 +995,11 @@ const char* Headline()
     case Verdict::Barren:
         line = "DLSS-NR exposure scan: nothing moved. No exposure to find here.";
         break;
+
+    case Verdict::Churned:
+        line = "DLSS-NR exposure scan: ABORTED by churn guard (" +
+               std::to_string(RecentFreedCount()) + " transient frees in 10s)";
+        break;
     }
 
     return line.c_str();
@@ -739,7 +1071,28 @@ const char* Status()
     return g_scan.status;
 }
 
-bool Scanning() { return Wanted(); }
+bool Scanning() { return Wanted() && !s_churnAborted.load(std::memory_order_acquire); }
+
+uint32_t SkippedPlacedCount() { return s_skippedPlacedCount.load(std::memory_order_relaxed); }
+
+uint32_t RecentFreedCount()
+{
+    std::lock_guard<std::mutex> lock(g_scanMutex);
+    PruneRecentFreedLocked(std::chrono::steady_clock::now());
+    return static_cast<uint32_t>(g_scan.recentFreedTimes.size());
+}
+
+bool IsChurnAborted() { return s_churnAborted.load(std::memory_order_acquire); }
+
+void ResetChurnAbort()
+{
+    std::lock_guard<std::mutex> lock(g_scanMutex);
+    s_churnAborted.store(false, std::memory_order_release);
+    g_scan.recentFreedTimes.clear();
+    s_recentFreedCount.store(0, std::memory_order_relaxed);
+    g_scan.complained = false;
+    g_scan.status = "ready";
+}
 
 // ---------------------------------------------------------------------------------------------
 // Multi-point anchoring
@@ -747,8 +1100,6 @@ bool Scanning() { return Wanted(); }
 
 namespace
 {
-std::vector<AnchorPoint> g_anchors;   // guarded by g_scanMutex, kept sorted by scan ascending
-
 void SortAnchorsLocked()
 {
     std::sort(g_anchors.begin(), g_anchors.end(),
@@ -950,41 +1301,96 @@ std::string SerializeAnchors()
 // with NR off pay nothing. The scan re-adopts candidates next frame.
 void ReleaseTrackedResources()
 {
-    std::lock_guard<std::mutex> lock(g_scanMutex);
+    ID3D12Fence* waitFence = nullptr;
+    uint64_t waitTarget = 0;
 
-    for (Tracked& t : g_scan.tracked)
     {
-        if (t.resource != nullptr)
-            t.resource->Release();
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        waitFence = g_scan.retireFence;
+        waitTarget = g_scan.lastSignaledFenceValue;
+        if (waitFence != nullptr)
+            waitFence->AddRef();
     }
 
-    g_scan.tracked.clear();
-    g_scan.complained = false;
+    WaitBrieflyForRetireFence(waitFence, waitTarget);
+    if (waitFence != nullptr)
+        waitFence->Release();
+
+    std::vector<ID3D12Resource*> toRelease;
+    {
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+
+        for (Tracked& t : g_scan.tracked)
+        {
+            if (t.resource != nullptr)
+                toRelease.push_back(t.resource);
+        }
+
+        g_scan.tracked.clear();
+        g_scan.adoptedAt.clear();
+        CollectCompletedRetiredLocked(true, toRelease);
+        g_scan.complained = false;
+    }
+
+    ReleaseResourcesUnlocked(toRelease);
 }
 
 void Shutdown()
 {
-    std::lock_guard<std::mutex> lock(g_scanMutex);
+    ID3D12Fence* waitFence = nullptr;
+    uint64_t waitTarget = 0;
 
-    for (Tracked& t : g_scan.tracked)
     {
-        if (t.resource != nullptr)
-            t.resource->Release();
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        waitFence = g_scan.retireFence;
+        waitTarget = g_scan.lastSignaledFenceValue;
+        if (waitFence != nullptr)
+            waitFence->AddRef();
     }
 
-    g_scan.tracked.clear();
+    WaitBrieflyForRetireFence(waitFence, waitTarget);
+    if (waitFence != nullptr)
+        waitFence->Release();
 
-    for (unsigned int i = 0; i < kSlots; ++i)
+    std::vector<ID3D12Resource*> toRelease;
+    ID3D12Fence* fenceToRelease = nullptr;
     {
-        if (g_scan.readback[i] != nullptr)
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+
+        for (Tracked& t : g_scan.tracked)
         {
-            g_scan.readback[i]->Release();
-            g_scan.readback[i] = nullptr;
+            if (t.resource != nullptr)
+                toRelease.push_back(t.resource);
         }
+
+        g_scan.tracked.clear();
+        g_scan.adoptedAt.clear();
+        g_scan.committedResources.clear();
+        g_scan.recentFreedTimes.clear();
+        s_recentFreedCount.store(0, std::memory_order_relaxed);
+        CollectCompletedRetiredLocked(true, toRelease);
+
+        for (unsigned int i = 0; i < kSlots; ++i)
+        {
+            if (g_scan.readback[i] != nullptr)
+            {
+                toRelease.push_back(g_scan.readback[i]);
+                g_scan.readback[i] = nullptr;
+            }
+        }
+
+        fenceToRelease = g_scan.retireFence;
+        g_scan.retireFence = nullptr;
+        g_scan.retireFenceDevice = nullptr;
+        g_scan.nextFenceValue = 0;
+        g_scan.lastSignaledFenceValue = 0;
+        g_scan.frames = 0;
+        g_scan.status = "not started";
     }
 
-    g_scan.frames = 0;
-    g_scan.status = "not started";
+    ReleaseResourcesUnlocked(toRelease);
+    if (fenceToRelease != nullptr)
+        fenceToRelease->Release();
 }
 
 } // namespace ExposureScan

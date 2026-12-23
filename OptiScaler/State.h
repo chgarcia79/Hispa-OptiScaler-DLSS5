@@ -337,6 +337,12 @@ class State
     bool isShuttingDown = false;
     std::string dlssgAppliedPreset;
     std::atomic<uint64_t> presentCount { 0 };
+    std::atomic<uint32_t> dlssOtaOverrideBlockedCount { 0 };
+    std::atomic<uint32_t> dlssSizeRecoveryCount { 0 };
+    std::atomic<bool> vulkanDualLayerHookActive { false };
+    std::atomic<uint32_t> vulkanMenuWatchdogTrips { 0 };
+    std::atomic<int> xeMfgOfferedMaxFrames { 3 };                      // 1..5 (2X..6X)
+    std::atomic<bool> xellNrFgPreInputSleepActive { false };
     std::set<PVOID> modulesToFree;
 
     // menu warnings

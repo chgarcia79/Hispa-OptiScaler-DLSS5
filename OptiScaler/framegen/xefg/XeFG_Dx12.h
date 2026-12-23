@@ -37,6 +37,9 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
         bool forceUiRecompBlockedDx11 = false;
         bool forceUiRecompBlockedHudfixOff = false;
         bool hudlessCaptured = false;
+        int offeredMaxFrames = 3; // 1..5 (2X..6X) offered to game when Source=Game
+        float sceneChangeThreshold = 0.35f;
+        bool sourceIsGame = false;
     };
 
   private:
@@ -73,6 +76,8 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
     uint64_t _refreshQueryMs = 0;
     float _cachedRefreshHz = 60.0f;
     bool _dynWasEnabled = false;
+    float _appliedSceneChangeThreshold = -1.0f;
+    std::atomic<bool> _loggedGameCapOnce { false };
 
     std::unique_ptr<DI_Dx12> _depthInvert;
 
@@ -84,6 +89,9 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
 
     float QueryDisplayRefreshHz();
     void SyncForceUiRecomposition();
+    void SyncSceneChangeThreshold();
+    bool IsGameDrivenMfg() const;
+    int GetOfferedMaxFrames(int providerMax) const;
     void UpdateDynamicMfg();
     void ApplyDynamicFrameCount(int nextFrames, int ceilingFrames);
 
@@ -138,5 +146,6 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
 
     // DynamicMFG & ForceUIRecomposition public API (fed by Phase 2 Config integration and OSD menu)
     void SetDynamicMfgConfig(bool enabled, int targetFps, bool forceUiRecomp);
+    void SetGameOfferedMaxFrames(int maxFrames);
     DynamicMfgStatus GetDynamicMfgStatus() const;
 };

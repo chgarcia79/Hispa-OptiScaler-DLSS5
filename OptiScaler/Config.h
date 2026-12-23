@@ -658,6 +658,10 @@ class Config
     CustomOptional<float> DlssNrDepthFadeNearDepth { 0.02f };
     CustomOptional<float> DlssNrDepthFadeFarDepth { 0.35f };
     CustomOptional<uint32_t> DlssNrSteadyTimerMs { 250 };
+    CustomOptional<bool> DlssNrAutoExposureSearch { false };           // [DlssNr] AutoExposureSearch = auto (default false)
+    CustomOptional<bool> DlssNrExposureCommittedOnly { true };         // [DlssNr] ExposureCommittedOnly = true
+    CustomOptional<bool> DlssNrExposureChurnGuard { true };            // [DlssNr] ExposureChurnGuard = true
+    CustomOptional<int>  DlssNrExposureChurnLimit { 128 };             // [DlssNr] ExposureChurnLimit = 128 (32..512)
 
     // --- end DLSS 5 Neural Rendering -------------------------------------------------------------
 
@@ -789,6 +793,15 @@ class Config
     CustomOptional<float> MenuBGColorG { 0.0f };
     CustomOptional<float> MenuBGColorB { 0.0f };
     CustomOptional<float> MenuBGColorA { 0.99f };
+    CustomOptional<bool> MenuPassClicksToGameWindow { false };         // [Menu] PassClicksToGameWindow = false
+
+    // Stuttometer
+    CustomOptional<bool> StuttometerAutoStart { false };               // [Stuttometer] AutoStartOnLaunch = false
+    CustomOptional<int>  StuttometerPreset { 0 };                      // [Stuttometer] Preset = 0 (0=balanced,1=competitive,2=conservative,3=forensic)
+    CustomOptional<float> StuttometerSpikeMultiplier { 2.0f };         // [Stuttometer] SpikeMultiplier = 2.0 (1.2..6.0)
+    CustomOptional<float> StuttometerMinSpikeDeltaMs { 4.0f };         // [Stuttometer] MinSpikeDeltaMs = 4.0 (1.0..30.0)
+    CustomOptional<bool> StuttometerTransitionSalience { true };       // [Stuttometer] TransitionSalience = true
+    CustomOptional<bool> StuttometerAudioTrigger { true };             // [Stuttometer] AudioTrigger = true
 
     // Hooks
     CustomOptional<bool> HookOriginalNvngxOnly { false };
@@ -866,6 +879,7 @@ class Config
     CustomOptional<Upscaler, SoftDefault> Dx11Upscaler { Upscaler::FSR22 };
     CustomOptional<Upscaler, SoftDefault> Dx12Upscaler { Upscaler::XeSS };
     CustomOptional<Upscaler, SoftDefault> VulkanUpscaler { Upscaler::FSR22 };
+    CustomOptional<bool> DlssAutoSizeRecovery { true };                // [Upscalers] DlssAutoSizeRecovery = true
 
     // Output Scaling
     CustomOptional<bool> OutputScalingEnabled { false };
@@ -909,6 +923,8 @@ class Config
     // vulkanwdx12
     CustomOptional<bool> VulkanUseCopyForInputs { false };
     CustomOptional<bool> VulkanUseCopyForOutput { false };
+    CustomOptional<bool> VulkanDualLayerPresentHook { true };          // [Vulkan] DualLayerPresentHook = true
+    CustomOptional<int>  VulkanMenuDrawWatchdogMs { 500 };             // [Vulkan] MenuDrawWatchdogMs = 500 (200..2000)
 
     // NVAPI Override
     CustomOptional<bool> DisableFlipMetering { false };
@@ -1036,6 +1052,7 @@ class Config
     CustomOptional<bool> FGXeFGForceBorderless { false };
     CustomOptional<bool> XeFGDepthResample { true };
     CustomOptional<bool> XeFGPaceWithFpsCap { true };
+    CustomOptional<float> XeFGSceneChangeThreshold { 0.35f };          // [XeFG] SceneChangeThreshold = 0.35 (0.05..1.00)
     CustomOptional<bool> XeMfgDynamic { false };
     CustomOptional<int> XeMfgDynamicTargetFps { 0 };
     CustomOptional<bool> XeMfgForceUiRecomposition { false };
@@ -1049,6 +1066,7 @@ class Config
     CustomOptional<bool> FGDLSSGOverrideForceDMFG { false };   // Overrides game's DLSSG mode to Dynamic
     CustomOptional<bool> FGDLSSGForceDMFG { false };           // Overrides Opti's DLSSG mode to Dynamic
     CustomOptional<float> FGDLSSGFramerateTargetDMFG { 0.0f }; // 0.0 means auto-detects the display refresh rate
+    CustomOptional<bool> DlssGIgnoreDriverOtaOverride { true };        // [DLSSG] IgnoreDriverOtaOverride = true
 
     // As per
     // https://github.com/artur-graniszewski/dlss-enabler-main/blob/a92464d468eb0d91ae17befa66c6bf6229f20b9f/Utils/DlssgProxy.cpp#L1033

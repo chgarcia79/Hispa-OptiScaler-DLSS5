@@ -1,6 +1,7 @@
 #include <pch.h>
 
 #include "IFeature_Vk.h"
+#include "DlssSizeRecovery.h"
 #include "State.h"
 #include "nvsdk_ngx_vk.h"
 
@@ -18,6 +19,9 @@ bool IFeature_Vk::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice In
 
     if (result)
     {
+        const auto upscaler = GetUpscalerType();
+        if ((upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD) && Handle() != nullptr)
+            DlssSizeRecovery::RecordCreated(Handle()->Id, RenderWidth(), RenderHeight());
 
         OutputScaler = std::make_unique<OS_Vk>("Output Scaling", InDevice, InPD, (TargetWidth() < DisplayWidth()));
         RCAS = std::make_unique<RCAS_Vk>("RCAS", InDevice, InPD);
@@ -277,8 +281,29 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
 
     // UpscalerTime->End(InCmdBuffer);
 
+    // Restore the output before any early return: the struct belongs to the game, and the passes below
+    // use their own copies.
+    if (paramOutput)
+    {
+        paramOutput->Resource.ImageViewInfo.Image = originalOutput.Image;
+        paramOutput->Resource.ImageViewInfo.ImageView = originalOutput.ImageView;
+        paramOutput->Resource.ImageViewInfo.SubresourceRange = originalOutput.SubresourceRange;
+        paramOutput->Resource.ImageViewInfo.Format = originalOutput.Format;
+        paramOutput->Resource.ImageViewInfo.Width = originalOutput.Width;
+        paramOutput->Resource.ImageViewInfo.Height = originalOutput.Height;
+    }
+
+    const bool isDlssFeature = (upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD);
     if (!evalResult)
+    {
+        if (isDlssFeature && Handle() != nullptr)
+            DlssSizeRecovery::TryRequestRecreate(Handle()->Id, RenderWidth(), RenderHeight());
+
         return false;
+    }
+
+    if (isDlssFeature && Handle() != nullptr)
+        DlssSizeRecovery::OnEvaluateSuccess(Handle()->Id);
 
     // Iterate FORWARDS to execute the shaders in the defined order
     for (auto& pass : pipeline)
@@ -290,17 +315,6 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
                 return false;
             }
         }
-    }
-
-    // Restore original output pointer
-    if (paramOutput)
-    {
-        paramOutput->Resource.ImageViewInfo.Image = originalOutput.Image;
-        paramOutput->Resource.ImageViewInfo.ImageView = originalOutput.ImageView;
-        paramOutput->Resource.ImageViewInfo.SubresourceRange = originalOutput.SubresourceRange;
-        paramOutput->Resource.ImageViewInfo.Format = originalOutput.Format;
-        paramOutput->Resource.ImageViewInfo.Width = originalOutput.Width;
-        paramOutput->Resource.ImageViewInfo.Height = originalOutput.Height;
     }
 
     _frameCount++;

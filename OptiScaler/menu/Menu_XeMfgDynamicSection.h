@@ -2,6 +2,7 @@
 
 // ImGui section for XeMFG Dynamic Multi-Frame Generation (auto-multiplier) and Force UI Recomposition.
 
+#include <State.h>
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <imgui/imgui.h>
 
@@ -83,6 +84,36 @@ void RenderXeMfgDynamicSection(ConfigLike* cfg, XeFG_Dx12* xefg, float menuScale
     ShowTip("0 uses the active monitor refresh rate (Hz) or active OptiScaler FPS limit.\n"
             "Values 1..360 target an explicit output framerate.");
     ImGui::EndDisabled();
+
+    const int offeredMax = std::clamp(State::Instance().xeMfgOfferedMaxFrames.load(std::memory_order_relaxed), 1, 5);
+    ImGui::TextDisabled("Offered to the game: up to %dX", offeredMax + 1);
+    int offeredSlider = offeredMax;
+    ImGui::PushItemWidth(175.0f * (std::max)(0.5f, menuScale));
+    if (ImGui::SliderInt("Max Offered (Game)##xemfg_offer", &offeredSlider, 1, 5, "%d interp"))
+    {
+        offeredSlider = std::clamp(offeredSlider, 1, 5);
+        State::Instance().xeMfgOfferedMaxFrames.store(offeredSlider, std::memory_order_release);
+        if (xefg)
+            xefg->SetGameOfferedMaxFrames(offeredSlider);
+    }
+    ImGui::PopItemWidth();
+    ShowTip("Caps the maximum XeMFG multiplier offered to the game (1=2X .. 5=6X, default 4X).\n"
+            "Lowering live steps down the active multiplier immediately.");
+
+    float scThreshold = std::clamp(cfg->XeFGSceneChangeThreshold.value_or_default(), 0.05f, 1.00f);
+    ImGui::PushItemWidth(175.0f * (std::max)(0.5f, menuScale));
+    bool scEdited = ImGui::SliderFloat("Scene Change Threshold##xefg_sct", &scThreshold, 0.05f, 1.00f, "%.2f");
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("R##xefg_sct_reset"))
+    {
+        scThreshold = 0.35f;
+        scEdited = true;
+    }
+    if (scEdited)
+        cfg->XeFGSceneChangeThreshold = std::clamp(scThreshold, 0.05f, 1.00f);
+    ShowTip("XeFG scene-change sensitivity (0.05..1.00, default 0.35).\n"
+            "Higher values disable interpolation more readily on camera cuts.");
 
     const bool dx11Blocked = isDx11Session || st.forceUiRecompBlockedDx11;
     const bool hudfixBlocked = st.forceUiRecompBlockedHudfixOff;

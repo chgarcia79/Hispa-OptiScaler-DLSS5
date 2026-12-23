@@ -10,6 +10,7 @@
 #include <misc/IdentifyGpu.h>
 
 #include <SimpleIni.h>
+#include <cmath>
 #include <format>
 
 static CSimpleIniA ini;
@@ -65,6 +66,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             Dx12Upscaler.set_from_config(readString("Upscalers", "Dx12Upscaler", true).transform(CodeToUpscalerFfx));
             VulkanUpscaler.set_from_config(
                 readString("Upscalers", "VulkanUpscaler", true).transform(CodeToUpscalerFfx));
+            DlssAutoSizeRecovery.set_from_config(readBool("Upscalers", "DlssAutoSizeRecovery"));
         }
 
         // Frame Generation
@@ -242,6 +244,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             FGXeFGForceBorderless.set_from_config(readBool("XeFG", "ForceBorderless"));
             XeFGDepthResample.set_from_config(readBool("XeFG", "DepthResample"));
             XeFGPaceWithFpsCap.set_from_config(readBool("XeFG", "PaceWithFpsCap"));
+            if (auto sceneTh = readFloat("XeFG", "SceneChangeThreshold");
+                sceneTh.has_value() && std::isfinite(sceneTh.value()))
+                XeFGSceneChangeThreshold.set_from_config(std::clamp(sceneTh.value(), 0.05f, 1.00f));
 
             auto xeMfgDyn = readBool("XeMFG", "DynamicMFG");
             if (!xeMfgDyn.has_value())
@@ -276,6 +281,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             FGDLSSGFramerateTargetDMFG.set_from_config(readFloat("DLSSG", "FramerateTargetDMFG"));
             FGDLSSGOverrideForceDMFG.set_from_config(readBool("DLSSG", "OverrideForceDMFG"));
             FGDLSSGForceDMFG.set_from_config(readBool("DLSSG", "ForceDMFG"));
+            DlssGIgnoreDriverOtaOverride.set_from_config(readBool("DLSSG", "IgnoreDriverOtaOverride"));
         }
 
         // FSR FG Inputs
@@ -633,6 +639,11 @@ bool Config::Reload(std::filesystem::path iniPath)
                 DlssNrDepthFadeFarDepth.set_from_config(std::clamp(fd.value(), 0.0001f, 1.0f));
             if (auto st = readUInt("DlssNr", "SteadyTimerMs"); st.has_value())
                 DlssNrSteadyTimerMs.set_from_config(std::clamp(st.value(), 0u, 2000u));
+            DlssNrAutoExposureSearch.set_from_config(readBool("DlssNr", "AutoExposureSearch"));
+            DlssNrExposureCommittedOnly.set_from_config(readBool("DlssNr", "ExposureCommittedOnly"));
+            DlssNrExposureChurnGuard.set_from_config(readBool("DlssNr", "ExposureChurnGuard"));
+            if (auto cl = readInt("DlssNr", "ExposureChurnLimit"); cl.has_value())
+                DlssNrExposureChurnLimit.set_from_config(std::clamp(cl.value(), 32, 512));
             UseGenericAppIdWithDlss.set_from_config(readBool("DLSS", "UseGenericAppIdWithDlss"));
 
             RenderPresetOverride.set_from_config(readBool("DLSS", "RenderPresetOverride"));
@@ -897,6 +908,29 @@ bool Config::Reload(std::filesystem::path iniPath)
             MenuBGColorG.set_from_config(readFloat("Menu", "BGColorG"));
             MenuBGColorB.set_from_config(readFloat("Menu", "BGColorB"));
             MenuBGColorA.set_from_config(readFloat("Menu", "BGColorA"));
+            MenuPassClicksToGameWindow.set_from_config(readBool("Menu", "PassClicksToGameWindow"));
+        }
+
+        // Vulkan
+        {
+            VulkanDualLayerPresentHook.set_from_config(readBool("Vulkan", "DualLayerPresentHook"));
+            if (auto wms = readInt("Vulkan", "MenuDrawWatchdogMs"); wms.has_value())
+                VulkanMenuDrawWatchdogMs.set_from_config(std::clamp(wms.value(), 200, 2000));
+        }
+
+        // Stuttometer
+        {
+            StuttometerAutoStart.set_from_config(readBool("Stuttometer", "AutoStartOnLaunch"));
+            if (auto sp = readInt("Stuttometer", "Preset"); sp.has_value())
+                StuttometerPreset.set_from_config(std::clamp(sp.value(), 0, 3));
+            if (auto sm = readFloat("Stuttometer", "SpikeMultiplier");
+                sm.has_value() && std::isfinite(sm.value()))
+                StuttometerSpikeMultiplier.set_from_config(std::clamp(sm.value(), 1.2f, 6.0f));
+            if (auto md = readFloat("Stuttometer", "MinSpikeDeltaMs");
+                md.has_value() && std::isfinite(md.value()))
+                StuttometerMinSpikeDeltaMs.set_from_config(std::clamp(md.value(), 1.0f, 30.0f));
+            StuttometerTransitionSalience.set_from_config(readBool("Stuttometer", "TransitionSalience"));
+            StuttometerAudioTrigger.set_from_config(readBool("Stuttometer", "AudioTrigger"));
         }
 
         // Hooks
@@ -1289,6 +1323,8 @@ bool Config::SaveIni()
         SaveUpscaler("Dx11Upscaler", Instance()->Dx11Upscaler);
         SaveUpscaler("Dx12Upscaler", Instance()->Dx12Upscaler);
         SaveUpscaler("VulkanUpscaler", Instance()->VulkanUpscaler);
+        ini.SetValue("Upscalers", "DlssAutoSizeRecovery",
+                     GetBoolValue(Instance()->DlssAutoSizeRecovery.value_for_config()).c_str());
     }
 
     // Frame Generation
@@ -1425,6 +1461,8 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->XeFGDepthResample.value_for_config()).c_str());
         ini.SetValue("XeFG", "PaceWithFpsCap",
                      GetBoolValue(Instance()->XeFGPaceWithFpsCap.value_for_config()).c_str());
+        ini.SetValue("XeFG", "SceneChangeThreshold",
+                     GetFloatValue(Instance()->XeFGSceneChangeThreshold.value_for_config()).c_str());
         ini.SetValue("XeMFG", "DynamicMFG",
                      GetBoolValue(Instance()->XeMfgDynamic.value_for_config()).c_str());
         ini.SetValue("XeMFG", "DynamicTargetFps",
@@ -1445,6 +1483,8 @@ bool Config::SaveIni()
         ini.SetValue("DLSSG", "OverrideForceDMFG",
                      GetBoolValue(Instance()->FGDLSSGOverrideForceDMFG.value_for_config()).c_str());
         ini.SetValue("DLSSG", "ForceDMFG", GetBoolValue(Instance()->FGDLSSGForceDMFG.value_for_config()).c_str());
+        ini.SetValue("DLSSG", "IgnoreDriverOtaOverride",
+                     GetBoolValue(Instance()->DlssGIgnoreDriverOtaOverride.value_for_config()).c_str());
     }
 
     // OptiFG
@@ -1830,6 +1870,14 @@ bool Config::SaveIni()
     ini.SetValue("DlssNr", "DepthFadeNearDepth", GetFloatValue(Instance()->DlssNrDepthFadeNearDepth.value_for_config()).c_str());
     ini.SetValue("DlssNr", "DepthFadeFarDepth", GetFloatValue(Instance()->DlssNrDepthFadeFarDepth.value_for_config()).c_str());
     ini.SetValue("DlssNr", "SteadyTimerMs", GetIntValue(Instance()->DlssNrSteadyTimerMs.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "AutoExposureSearch",
+                 GetBoolValue(Instance()->DlssNrAutoExposureSearch.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "ExposureCommittedOnly",
+                 GetBoolValue(Instance()->DlssNrExposureCommittedOnly.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "ExposureChurnGuard",
+                 GetBoolValue(Instance()->DlssNrExposureChurnGuard.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "ExposureChurnLimit",
+                 GetIntValue(Instance()->DlssNrExposureChurnLimit.value_for_config()).c_str());
         ini.SetValue("DLSS", "RenderPresetOverride",
                      GetBoolValue(Instance()->RenderPresetOverride.value_for_config()).c_str());
         ini.SetValue("DLSS", "RenderPresetForAll",
@@ -2033,6 +2081,32 @@ bool Config::SaveIni()
         ini.SetValue("Menu", "BGColorG", GetFloatValue(Instance()->MenuBGColorG.value_for_config()).c_str());
         ini.SetValue("Menu", "BGColorB", GetFloatValue(Instance()->MenuBGColorB.value_for_config()).c_str());
         ini.SetValue("Menu", "BGColorA", GetFloatValue(Instance()->MenuBGColorA.value_for_config()).c_str());
+        ini.SetValue("Menu", "PassClicksToGameWindow",
+                     GetBoolValue(Instance()->MenuPassClicksToGameWindow.value_for_config()).c_str());
+    }
+
+    // Vulkan
+    {
+        ini.SetValue("Vulkan", "DualLayerPresentHook",
+                     GetBoolValue(Instance()->VulkanDualLayerPresentHook.value_for_config()).c_str());
+        ini.SetValue("Vulkan", "MenuDrawWatchdogMs",
+                     GetIntValue(Instance()->VulkanMenuDrawWatchdogMs.value_for_config()).c_str());
+    }
+
+    // Stuttometer
+    {
+        ini.SetValue("Stuttometer", "AutoStartOnLaunch",
+                     GetBoolValue(Instance()->StuttometerAutoStart.value_for_config()).c_str());
+        ini.SetValue("Stuttometer", "Preset",
+                     GetIntValue(Instance()->StuttometerPreset.value_for_config()).c_str());
+        ini.SetValue("Stuttometer", "SpikeMultiplier",
+                     GetFloatValue(Instance()->StuttometerSpikeMultiplier.value_for_config()).c_str());
+        ini.SetValue("Stuttometer", "MinSpikeDeltaMs",
+                     GetFloatValue(Instance()->StuttometerMinSpikeDeltaMs.value_for_config()).c_str());
+        ini.SetValue("Stuttometer", "TransitionSalience",
+                     GetBoolValue(Instance()->StuttometerTransitionSalience.value_for_config()).c_str());
+        ini.SetValue("Stuttometer", "AudioTrigger",
+                     GetBoolValue(Instance()->StuttometerAudioTrigger.value_for_config()).c_str());
     }
 
     // Hooks
@@ -2346,6 +2420,8 @@ bool Config::SaveXeFG()
     ini.SetValue("XeFG", "JitteredMV", GetBoolValue(Instance()->FGXeFGJitteredMV.value_for_config()).c_str());
     ini.SetValue("XeFG", "HighResMV", GetBoolValue(Instance()->FGXeFGHighResMV.value_for_config()).c_str());
     ini.SetValue("XeFG", "DepthResample", GetBoolValue(Instance()->XeFGDepthResample.value_for_config()).c_str());
+    ini.SetValue("XeFG", "SceneChangeThreshold",
+                 GetFloatValue(Instance()->XeFGSceneChangeThreshold.value_for_config()).c_str());
     ini.SetValue("XeMFG", "DynamicMFG", GetBoolValue(Instance()->XeMfgDynamic.value_for_config()).c_str());
     ini.SetValue("XeMFG", "DynamicTargetFps", GetIntValue(Instance()->XeMfgDynamicTargetFps.value_for_config()).c_str());
     ini.SetValue("XeMFG", "ForceUIRecomposition", GetBoolValue(Instance()->XeMfgForceUiRecomposition.value_for_config()).c_str());
