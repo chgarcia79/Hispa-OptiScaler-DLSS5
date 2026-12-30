@@ -343,22 +343,52 @@ void IdentifyGpu::getHardwareAdapter(IDXGIFactory* InFactory, IDXGIAdapter** InA
     }
 }
 
+static bool IsLoaderLockHeldByCurrentThread()
+{
+    // x64 PEB: LoaderLock resides at offset 0x110
+    const auto peb = reinterpret_cast<const BYTE*>(__readgsqword(0x60));
+    if (peb == nullptr)
+        return false;
+    const auto loaderLock = *reinterpret_cast<const RTL_CRITICAL_SECTION* const*>(peb + 0x110);
+    return loaderLock != nullptr && loaderLock->OwningThread == ULongToHandle(GetCurrentThreadId());
+}
+
 std::vector<GpuInformation> IdentifyGpu::getAllGpus()
 {
     thread_local bool is_fetching = false;
     if (is_fetching)
         return {};
 
-    std::scoped_lock lock(mutex);
+    const auto cacheReady = [] { return !cache.empty() && cache.front().deviceId != VendorId::Invalid; };
 
-    if (!cache.empty() && cache.front().deviceId != VendorId::Invalid)
     {
-        return cache;
+        std::scoped_lock lock(mutex);
+        if (cacheReady())
+            return cache;
+    }
+
+    // checkGpuInfo creates a DXGI factory and loads DLLs, which requires the OS loader lock.
+    // If the current thread already holds the loader lock (e.g. entering via LoadLibrary hooks inside DllMain),
+    // blocking on another thread running checkGpuInfo deadlocks startup. Try-lock instead and bail out if busy.
+    std::unique_lock detectLock(detectMutex, std::defer_lock);
+    if (!IsLoaderLockHeldByCurrentThread())
+        detectLock.lock();
+    else if (!detectLock.try_lock())
+        return {};
+
+    {
+        std::scoped_lock lock(mutex);
+        if (cacheReady())
+            return cache;
     }
 
     is_fetching = true;
-    cache = checkGpuInfo();
+    auto detected = checkGpuInfo();
     is_fetching = false;
+
+    std::scoped_lock lock(mutex);
+    if (!cacheReady())
+        cache = std::move(detected);
 
     // TODO: try to reactivate DxgiSpoofing if was auto on Nvidia cards without DLSS
     return cache;
@@ -376,7 +406,9 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
         return;
 
     // Making sure the cache is filled
-    getAllGpus();
+    auto allGpus = getAllGpus();
+    if (allGpus.empty())
+        return;
 
     auto d3d12Module = KernelBaseProxy::GetModuleHandleW_()(L"d3d12.dll");
     if (!d3d12Module)
@@ -401,7 +433,7 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
     };
     std::vector<D3d12Result> results;
 
-    for (auto& gpuInfo : cache)
+    for (const auto& gpuInfo : allGpus)
     {
         if (gpuInfo.vendorId != VendorId::AMD && !gpuInfo.usesDxvk &&
             Config::Instance()->Fsr4ForceModel.value_or_default() == FSR4Support::None)

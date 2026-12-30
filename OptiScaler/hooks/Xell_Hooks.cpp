@@ -50,14 +50,18 @@ bool XellHooks::Hook()
 
 void XellHooks::setOurContext(xell_context_handle_t context) { ourContext = context; }
 
-void XellHooks::blockExternalContexts(bool state) { blockExternal = state; }
+void XellHooks::blockExternalContexts(bool state)
+{
+    blockExternal = state;
+    if (state)
+        gamesContextCanLimitFps = false;
+}
 
-// Use context to determine blocking, otherwise just block calls from exe
+// Use context to determine blocking, otherwise just block calls from exe.
+// Must stay free of bookkeeping: hkxellDestroyContext calls it after clearing gamesContext, so recording the
+// destroyed context here left a dangling pointer that crashed the next XellHooks::update().
 bool XellHooks::shouldBlock(xell_context_handle_t context)
 {
-    if (context && ourContext != context && gamesContext != context)
-        gamesContext = context;
-
     if (!blockExternal)
         return false;
 
@@ -163,6 +167,9 @@ xell_result_t XellHooks::hkxellDestroyContext(xell_context_handle_t context)
 }
 xell_result_t XellHooks::hkxellSetSleepMode(xell_context_handle_t context, const xell_sleep_params_t* param)
 {
+    if (context && ourContext != context && gamesContext != context)
+        gamesContext = context;
+
     if (shouldBlock(context))
         return XELL_RESULT_SUCCESS;
 
@@ -184,6 +191,9 @@ xell_result_t XellHooks::hkxellSetSleepMode(xell_context_handle_t context, const
 }
 xell_result_t XellHooks::hkxellGetSleepMode(xell_context_handle_t context, xell_sleep_params_t* param)
 {
+    if (context && ourContext != context && gamesContext != context)
+        gamesContext = context;
+
     if (shouldBlock(context))
         return XELL_RESULT_SUCCESS;
     // spdlog::info("xellGetSleepMode");
@@ -191,6 +201,9 @@ xell_result_t XellHooks::hkxellGetSleepMode(xell_context_handle_t context, xell_
 }
 xell_result_t XellHooks::hkxellSleep(xell_context_handle_t context, uint32_t frame_id)
 {
+    if (context && ourContext != context && gamesContext != context)
+        gamesContext = context;
+
     if (shouldBlock(context))
         return XELL_RESULT_SUCCESS;
     // spdlog::info("xellSleep: {}", frame_id);
@@ -199,6 +212,9 @@ xell_result_t XellHooks::hkxellSleep(xell_context_handle_t context, uint32_t fra
 xell_result_t XellHooks::hkxellAddMarkerData(xell_context_handle_t context, uint32_t frame_id,
                                              xell_latency_marker_type_t marker)
 {
+    if (context && ourContext != context && gamesContext != context)
+        gamesContext = context;
+
     if (shouldBlock(context))
         return XELL_RESULT_SUCCESS;
     // spdlog::info("xellAddMarkerData {}: {}", magic_enum::enum_name(marker), frame_id);

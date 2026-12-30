@@ -144,11 +144,11 @@ HMODULE WINAPI KernelHooks::hk_K32_GetModuleHandleA(LPCSTR lpModuleName)
             // For system with amdxc64 loaded - we should've caught the load and hooked it
             // For systems without - we provide that app with a fake handle and track the usage that way
 
-            auto original = o_K32_GetModuleHandleA(lpModuleName);
+            auto original = o_K32_GetModuleHandleA ? o_K32_GetModuleHandleA(lpModuleName)
+                                                   : Kernel32Proxy::GetModuleHandleA_()(lpModuleName);
 
-            auto primaryGpu = IdentifyGpu::getPrimaryGpu();
-
-            if (original == nullptr && primaryGpu.fsr4Support != FSR4Support::None)
+            // Filter by null result first so GPU detection is never triggered when amdxc64.dll is already loaded
+            if (original == nullptr && IdentifyGpu::getPrimaryGpu().fsr4Support != FSR4Support::None)
             {
                 LOG_INFO("giving a fake HMODULE for amdxc64.dll");
                 return amdxc64Mark;
@@ -172,11 +172,10 @@ HMODULE WINAPI KernelHooks::hk_K32_GetModuleHandleW(LPCWSTR lpModuleName)
 
             // See comments in hk_K32_GetModuleHandleA
 
-            auto original = o_K32_GetModuleHandleW(lpModuleName);
+            auto original = o_K32_GetModuleHandleW ? o_K32_GetModuleHandleW(lpModuleName)
+                                                   : Kernel32Proxy::GetModuleHandleW_()(lpModuleName);
 
-            auto primaryGpu = IdentifyGpu::getPrimaryGpu();
-
-            if (original == nullptr && primaryGpu.fsr4Support != FSR4Support::None)
+            if (original == nullptr && IdentifyGpu::getPrimaryGpu().fsr4Support != FSR4Support::None)
             {
                 LOG_INFO("giving a fake HMODULE for amdxc64.dll");
                 return amdxc64Mark;
@@ -238,7 +237,7 @@ FARPROC WINAPI KernelHooks::hk_KB_GetProcAddress(HMODULE hModule, LPCSTR lpProcN
 VALIDATE_HOOK(hk_K32_GetFileAttributesW, Kernel32Proxy::PFN_GetFileAttributesW)
 DWORD WINAPI KernelHooks::hk_K32_GetFileAttributesW(LPCWSTR lpFileName)
 {
-    if (!State::Instance().nvngxExists && State::Instance().nvngxReplacement.has_value() &&
+    if (lpFileName != nullptr && !State::Instance().nvngxExists && State::Instance().nvngxReplacement.has_value() &&
         (Config::Instance()->DxgiSpoofing.value_or_default() ||
          Config::Instance()->StreamlineSpoofing.value_or_default()))
     {
@@ -265,7 +264,7 @@ HANDLE WINAPI KernelHooks::hk_K32_CreateFileW(LPCWSTR lpFileName, DWORD dwDesire
                                               LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                               DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
-    if (!State::Instance().nvngxExists && State::Instance().nvngxReplacement.has_value() &&
+    if (lpFileName != nullptr && !State::Instance().nvngxExists && State::Instance().nvngxReplacement.has_value() &&
         (Config::Instance()->DxgiSpoofing.value_or_default() ||
          Config::Instance()->StreamlineSpoofing.value_or_default()))
     {
@@ -294,7 +293,11 @@ HANDLE WINAPI KernelHooks::hk_K32_CreateFileW(LPCWSTR lpFileName, DWORD dwDesire
 VALIDATE_HOOK(hk_K32_OutputDebugStringW, Kernel32Proxy::PFN_OutputDebugStringW)
 VOID WINAPI KernelHooks::hk_K32_OutputDebugStringW(LPCWSTR lpOutputString)
 {
-    o_K32_OutputDebugStringW(lpOutputString);
+    if (o_K32_OutputDebugStringW != nullptr)
+        o_K32_OutputDebugStringW(lpOutputString);
+
+    if (lpOutputString == nullptr)
+        return;
 
     std::wstring result(lpOutputString);
 
@@ -309,7 +312,11 @@ VOID WINAPI KernelHooks::hk_K32_OutputDebugStringW(LPCWSTR lpOutputString)
 VALIDATE_HOOK(hk_K32_OutputDebugStringA, Kernel32Proxy::PFN_OutputDebugStringA)
 VOID WINAPI KernelHooks::hk_K32_OutputDebugStringA(LPCSTR lpOutputString)
 {
-    o_K32_OutputDebugStringA(lpOutputString);
+    if (o_K32_OutputDebugStringA != nullptr)
+        o_K32_OutputDebugStringA(lpOutputString);
+
+    if (lpOutputString == nullptr)
+        return;
 
     std::string result(lpOutputString);
 

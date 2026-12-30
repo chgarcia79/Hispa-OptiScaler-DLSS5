@@ -153,5 +153,13 @@ std::optional<double> LastGpuTime();
 void RequestCapture(unsigned int frames);
 bool CaptureInProgress();
 
+// Status of Preset B weights on an INT8 or NVFP4 native kernel set (#505/#506).
+struct PresetBWeightsSummary
+{
+    std::string weightsB;         // what an INT8 or NVFP4 kernel set does with the Preset B weights set; empty = nothing to say
+    std::string weightsBNotInUse; // the same in a few words when they are not in use
+    bool weightsBOnDll = true;    // false when that kernel set runs every pass on Preset B, so the DLL's outcome is stale
+};
+
 void Shutdown();
 } // namespace DlssNr

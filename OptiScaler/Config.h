@@ -662,6 +662,7 @@ class Config
     CustomOptional<bool> DlssNrExposureCommittedOnly { true };         // [DlssNr] ExposureCommittedOnly = true
     CustomOptional<bool> DlssNrExposureChurnGuard { true };            // [DlssNr] ExposureChurnGuard = true
     CustomOptional<int>  DlssNrExposureChurnLimit { 128 };             // [DlssNr] ExposureChurnLimit = 128 (32..512)
+    CustomOptional<bool> DlssNrNativeFgReflexPassthrough { false };    // [DlssNr] NativeFgReflexPassthrough = auto (default false)
 
     // --- end DLSS 5 Neural Rendering -------------------------------------------------------------
 
@@ -1080,8 +1081,28 @@ class Config
     CustomOptional<bool> FN_ForceLatencyFlex { false };
     CustomOptional<LFXMode> FN_LatencyFlexMode { LFXMode::Conservative };
     CustomOptional<ForceReflex> FN_ForceReflex { ForceReflex::InGame };
-    CustomOptional<LowLatencyInput> LowLatencyInput { LowLatencyInput::Auto }; // TODO: no reading/saving to config
+    CustomOptional<LowLatencyInput> LowLatencyInput { LowLatencyInput::Auto };
     CustomOptional<LowLatencyMode> LowLatencyOutput { LowLatencyMode::Auto };
+
+    // Reflex 2 Frame Warp (optiscaler-reflex2 v0.7.3)
+    CustomOptional<bool> Reflex2Enabled { false };                     // [Reflex2] Enabled = false
+    CustomOptional<int> Reflex2CameraSource { 0 };                     // 0 = Auto, 1 = Streamline, 2 = Universal
+    CustomOptional<float> Reflex2DrawAhead { 0.0f };                   // 0.0 .. 1.0
+    CustomOptional<float> Reflex2FirstPersonGunMaskMeters { 0.75f };   // 0.0 .. 2.0
+    CustomOptional<bool> Reflex2ThirdPersonCharMask { false };
+    CustomOptional<bool> Reflex2AutoStaticHud { true };
+    CustomOptional<int> Reflex2MirrorEdgePadPx { 0 };                  // 0 .. 128
+    CustomOptional<int> Reflex2FgTimingMode { 0 };                     // 0 = Auto, 1 = Original, 2 = Spaced
+    CustomOptional<bool> Reflex2UseHudless { true };
+    CustomOptional<bool> Reflex2ForceHudlessIn1x { false };
+    CustomOptional<float> Reflex2LatencyReduction { 1.0f };
+    CustomOptional<float> Reflex2InputDelayMs { 0.0f };
+    CustomOptional<float> Reflex2MaxAngleDeg { 20.0f };
+    CustomOptional<bool> Reflex2EdgeBlur { false };
+    CustomOptional<float> Reflex2EdgeBlurStrength { 0.5f };
+    CustomOptional<float> Reflex2OverscanZoomIn { 0.0f };
+    CustomOptional<bool> Reflex2AutoSensitivity { true };
+    CustomOptional<bool> Reflex2SkipWhenCameraStill { true };
 
     // Inputs
     CustomOptional<bool> EnableDlssInputs { true };

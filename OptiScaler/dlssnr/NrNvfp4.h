@@ -46,8 +46,11 @@ inline constexpr unsigned ModelInt8 = 25,       // Model A as INT8 kernels and w
                           ModelInt8Double = 26, // INT8: one pass with the look of two
                           ModelInt8Alternate = 27, // INT8 Original with its alternate weights
                           ModelInt8DoubleAlternate = 28, // INT8 2xPass-in-one with its alternate weights
-                          ModelInt8PresetB = 29; // Preset B (Model B small network) as INT8 kernels and weights (#454)
+                          ModelInt8PresetB = 29, // Preset B (Model B small network) as INT8 kernels and weights (#454)
+                          ModelNvfp4PresetB = 30; // Preset B (Model B small network) on NVFP4 RTX 50 (#506)
 constexpr bool IsInt8PresetB(unsigned preset) { return preset == ModelInt8PresetB; }
+constexpr bool IsNvfp4PresetB(unsigned preset) { return preset == ModelNvfp4PresetB; }
+constexpr bool IsPresetB(unsigned preset) { return IsInt8PresetB(preset) || IsNvfp4PresetB(preset); }
 constexpr bool IsInt8(unsigned preset) { return preset >= ModelInt8 && preset <= ModelInt8PresetB; }
 constexpr unsigned Int8Set(unsigned preset)
 {
@@ -79,11 +82,11 @@ constexpr unsigned Current(unsigned preset)
 }
 constexpr bool UsesNativeHost(unsigned preset)
 {
-    return IsInt8(preset) || IsFp8(preset) || preset == ModelANvfp4 || IsPassInOne(preset);
+    return IsInt8(preset) || IsFp8(preset) || preset == ModelANvfp4 || IsNvfp4PresetB(preset) || IsPassInOne(preset);
 }
 constexpr bool IsKnown(unsigned preset)
 {
-    return preset == ModelANvfp4 || IsPassInOne(preset) || IsFp8(preset) || IsInt8(preset);
+    return preset == ModelANvfp4 || IsNvfp4PresetB(preset) || IsPassInOne(preset) || IsFp8(preset) || IsInt8(preset);
 }
 // Every value from 4 up asks for a model of ours: one this build does not have fails visibly (BeginEvaluation).
 constexpr bool IsNvfp4(unsigned preset) { return preset >= ModelANvfp4; }
@@ -106,6 +109,7 @@ inline constexpr ModelEntry kModels[] = {
     { ModelInt8DoubleAlternate, "INT8 2xPass-in-one - Alternate training" },
     { ModelInt8PresetB, "INT8 Optimized (Preset B)" },
     { ModelANvfp4, "NVFP4 Original" },
+    { ModelNvfp4PresetB, "NVFP4 Optimized (Preset B)" },
     { ModelTwoDouble4k, "NVFP4 2xPass-in-one" },
     { ModelTwoTriple4k, "NVFP4 3xPass-in-one" },
 };
@@ -155,6 +159,12 @@ void Release(ID3D12Device* device);
 void ReleaseUnusedWeights(ID3D12Device* device, unsigned keepFp8Set = 0);
 // True when `assets` carries INT8 Model B files (`int8/modelB/modelB_i8.plan` or `modelB/modelB_i8.plan` + `int8_set<n>` with `blendweight`, #454).
 bool HasInt8PresetB(const std::filesystem::path& assets, unsigned* outSet = nullptr);
+// True when `assets` carries NVFP4 Model B files (`modelB_fp4.plan`, `fp8b_set<n>` with `blendweight`, `split4b/vit4b/ffn4b` + `fp8/` sm120, #506).
+bool HasNvfp4PresetB(const std::filesystem::path& assets, unsigned* outSet = nullptr);
+// Active Preset B weights set name (`""` = pack/stock default) and human-readable status for INT8/NVFP4 Preset B (#505/#506).
+void SetPresetBWeightsSet(const std::string& setName);
+std::string PresetBWeightsSet();
+std::string PresetBWeightsStatus(unsigned preset, const std::filesystem::path& assets);
 std::string Status();
 
 // INT8 and NVFP4 have one native host per pass: its kernels and weights (shared by every host on the device), its

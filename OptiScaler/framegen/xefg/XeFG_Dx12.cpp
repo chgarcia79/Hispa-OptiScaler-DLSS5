@@ -67,6 +67,9 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
         }
 
         LOG_INFO("XeFG context created");
+        _uiPolicy.Reset();
+        _uiComposition = false;
+        _dynamicCount.Reset();
         result = XeFGProxy::SetLoggingCallback()(_swapChainContext, XEFG_SWAPCHAIN_LOGGING_LEVEL_DEBUG, xefgLogCallback,
                                                  nullptr);
 
@@ -175,6 +178,9 @@ bool XeFG_Dx12::DestroySwapchainContext()
     LOG_DEBUG("");
 
     XeMfgLoader::ResetPacingContext();
+    _uiPolicy.Reset();
+    _uiComposition = false;
+    _dynamicCount.Reset();
 
     if (_swapChainContext != nullptr && !State::Instance().isShuttingDown)
     {
@@ -270,6 +276,9 @@ xefg_swapchain_d3d12_resource_data_t XeFG_Dx12::GetResourceData(FG_ResourceType 
 bool XeFG_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQueue, DXGI_SWAP_CHAIN_DESC* desc,
                                 IDXGISwapChain** swapChain, bool readyToRelease)
 {
+    if (!IsGameDrivenMfg() && XeMfgLoader::EnabledForSession())
+        State::Instance().gameDlssgReplacedByOwnFg.store(true, std::memory_order_release);
+
     if (State::Instance().currentFGSwapchain != nullptr && _hwnd == desc->OutputWindow)
     {
         if (Config::Instance()->FGPreserveSwapChain.value_or_default())
@@ -495,6 +504,9 @@ bool XeFG_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue* cmdQ
                                  DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
                                  IDXGISwapChain1** swapChain, bool readyToRelease)
 {
+    if (!IsGameDrivenMfg() && XeMfgLoader::EnabledForSession())
+        State::Instance().gameDlssgReplacedByOwnFg.store(true, std::memory_order_release);
+
     if (State::Instance().currentFGSwapchain != nullptr && _hwnd == hwnd)
     {
         if (Config::Instance()->FGPreserveSwapChain.value_or_default())
@@ -701,6 +713,31 @@ void XeFG_Dx12::CreateContext(ID3D12Device* device, FG_Constants& fgConstants)
     }
 }
 
+bool XeFG_Dx12::UiCompositionWanted() const
+{
+    const auto* cfg = Config::Instance();
+    return (cfg != nullptr && cfg->FGXeFGUIComposition.value_or_default()) ||
+           _forceUiRecompApplied.load(std::memory_order_relaxed);
+}
+
+void XeFG_Dx12::SetUiComposition(bool enable)
+{
+    _uiComposition = enable;
+    if (_swapChainContext == nullptr || XeFGProxy::SetUiCompositionState() == nullptr)
+        return;
+
+    const auto uiState =
+        enable ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
+
+#ifndef DONT_USE_XMX
+    ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+#endif // !DONT_USE_XMX
+
+    const auto uiResult = XeFGProxy::SetUiCompositionState()(_swapChainContext, uiState);
+    if (uiResult != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+        LOG_ERROR("SetUiCompositionState error: {} ({})", magic_enum::enum_name(uiResult), (UINT) uiResult);
+}
+
 void XeFG_Dx12::Activate()
 {
     LOG_DEBUG("");
@@ -714,6 +751,14 @@ void XeFG_Dx12::Activate()
         (IsLowResMV() || nativeAA || (State::Instance().gameQuirks & GameQuirk::ForceFGRenderSizeMVs) ||
          Config::Instance()->FGXeFGIgnoreInitChecks.value_or_default()))
     {
+        // Returning from a pause: free opportunity to switch UI composition off without costing a second pause
+        if (XeFGProxy::SetUiCompositionState() != nullptr &&
+            _uiPolicy.Resume(UiCompositionWanted()) == xefg::UiCompositionPolicy::Action::Disable)
+        {
+            LOG_INFO("UI composition off: setting off, with the pause already running");
+            SetUiComposition(false);
+        }
+
         auto result = XeFGProxy::SetEnabled()(_swapChainContext, true);
 
         if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS)
@@ -821,29 +866,17 @@ bool XeFG_Dx12::Dispatch()
 
     SyncSceneChangeThreshold();
 
-    const bool hasHudlessNow = IsUsingHudless(fIndex);
-    const bool desiredUiComp = (Config::Instance()->FGXeFGUIComposition.value_or_default() ||
-                                _forceUiRecompApplied.load(std::memory_order_relaxed)) &&
-                               hasHudlessNow;
-    if (XeFGProxy::SetUiCompositionState() != nullptr && desiredUiComp != _uiComposition)
+    if (XeFGProxy::SetUiCompositionState() != nullptr)
     {
-        // To prevent XeLL issues
-        LOG_DEBUG("UI Composition state changed {}, skipping rendering for 10 frames", desiredUiComp);
-        state.WAR_xefgRequestFGToggle = true;
-
-        _uiComposition = desiredUiComp;
-
-        auto uiState =
-            _uiComposition ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
-
-#ifndef DONT_USE_XMX
-        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
-#endif // !DONT_USE_XMX
-
-        auto uiResult = XeFGProxy::SetUiCompositionState()(_swapChainContext, uiState);
-
-        if (uiResult != XEFG_SWAPCHAIN_RESULT_SUCCESS)
-            LOG_ERROR("SetUiCompositionState error: {} ({})", magic_enum::enum_name(uiResult), (UINT) uiResult);
+        const auto action = _uiPolicy.Frame(UiCompositionWanted(), IsUsingHudless(fIndex));
+        if (action != xefg::UiCompositionPolicy::Action::None)
+        {
+            const bool enable = (action == xefg::UiCompositionPolicy::Action::Enable);
+            LOG_INFO("UI composition {}: {}, skipping rendering for 10 frames", enable ? "on" : "off",
+                     enable ? "HUD-less tagged" : "setting off");
+            state.WAR_xefgRequestFGToggle = true;
+            SetUiComposition(enable);
+        }
     }
 
     if (XeFGProxy::SetNumInterpolatedFrames() != nullptr)
@@ -1152,6 +1185,16 @@ void XeFG_Dx12::RequestInterpolatedFrameCount(UINT interpolatedFrameCount)
 
 bool XeFG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount)
 {
+    // Keep game's DLSS-G out when XeMFG Source=OptiScaler generates the frames: per-frame "DLSS-G off" calls from the
+    // game must not put XeFG into 0-frame passthrough (-14).
+    if (!_applyingUserCount && !IsGameDrivenMfg() && XeMfgLoader::EnabledForSession() && interpolatedFrameCount == 0)
+    {
+        static std::atomic<bool> s_loggedIgnoredZero { false };
+        if (!s_loggedIgnoredZero.exchange(true, std::memory_order_relaxed))
+            LOG_INFO("XeMFG Source=OptiScaler: ignoring game's 0-frame passthrough request");
+        return true;
+    }
+
     LOG_INFO("XeFG SetInterpolatedFrameCount called with count: {}", interpolatedFrameCount);
 
     int effectiveMax = static_cast<int>(XeMfgLoader::EffectiveMax(_maxInterpolationCount));
@@ -1447,7 +1490,11 @@ bool XeFG_Dx12::Present()
     // Game's present thread, before the frame reaches Intel: the place to apply a menu request.
     const int pendingCount = _pendingInterpolationCount.exchange(-1, std::memory_order_acq_rel);
     if (pendingCount >= 0)
+    {
+        _applyingUserCount = true;
         SetInterpolatedFrameCount(static_cast<UINT>(pendingCount));
+        _applyingUserCount = false;
+    }
 
     SyncForceUiRecomposition();
     SyncSceneChangeThreshold();
@@ -2160,6 +2207,7 @@ void XeFG_Dx12::UpdateDynamicMfg()
         {
             _dynWasEnabled = false;
             _dynLastStepMs = 0;
+            _dynamicCount.Reset();
             config->FGXeFGInterpolationCount = ceiling;
             ApplyDynamicFrameCount(ceiling, ceiling);
         }
@@ -2170,43 +2218,32 @@ void XeFG_Dx12::UpdateDynamicMfg()
     if (!fgRunning || _framesToInterpolate < 1)
     {
         _dynLastStepMs = 0;
+        _dynamicCount.Reset();
         return;
     }
 
     if (_framesToInterpolate > ceiling)
     {
         _dynLastStepMs = GetTickCount64();
+        _dynamicCount.Reset();
         ApplyDynamicFrameCount(ceiling, ceiling);
         return;
     }
 
     const uint64_t nowMs = GetTickCount64();
-    if (_dynLastStepMs == 0)
-    {
-        _dynLastStepMs = nowMs;
-        return;
-    }
-    if (nowMs - _dynLastStepMs < 1000ULL)
-        return;
-
     const float baseMs = _smoothedBaseFrameMs.load(std::memory_order_relaxed);
     if (baseMs <= 0.1f || target <= 1.0f)
         return;
 
-    const float baseFps = 1000.0f / baseMs;
     const int cur = _framesToInterpolate;
-    const float curOutFps = baseFps * static_cast<float>(cur + 1);
-    int next = cur;
-    if (curOutFps < target * 0.95f && cur < ceiling)
-        next = cur + 1;
-    else if (cur > 1 && (baseFps * static_cast<float>(cur)) >= target * 1.05f)
-        next = cur - 1;
+    const float curOutFps = (1000.0f / baseMs) * static_cast<float>(cur + 1);
+    const int next = _dynamicCount.Update({ nowMs, baseMs, target, hz, capFps, cur, ceiling });
 
     if (next != cur)
     {
         _dynLastStepMs = nowMs;
-        LOG_INFO("XeMFG DynamicMFG: {}x -> {}x (base {:.2f} ms, est {:.1f} -> target {:.1f} FPS)", cur + 1, next + 1,
-                 baseMs, curOutFps, target);
+        LOG_INFO("XeMFG DynamicMFG: {}x -> {}x (base {:.2f} ms, est {:.1f} -> target {:.1f} FPS, hz {:.0f})", cur + 1,
+                 next + 1, baseMs, curOutFps, target, hz);
         ApplyDynamicFrameCount(next, ceiling);
     }
 }

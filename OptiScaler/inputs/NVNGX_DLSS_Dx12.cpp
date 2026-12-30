@@ -25,6 +25,7 @@
 #include <imgui/ImGuiNotify.hpp>
 
 #include <hooks/D3D12_Hooks.h>
+#include <low_latency/Reflex2Bridge.h>
 
 #include <dxgi1_4.h>
 #include <shared_mutex>
@@ -400,6 +401,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void)
         DlssNr::Shutdown();
     }
 
+    Reflex2Bridge::ScopedNgxShutdown reflex2ShutdownGuard {};
+
     // Added `&& !State::Instance().isShuttingDown` hack for crash on exit
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx12Inited() &&
         !State::Instance().isShuttingDown)
@@ -456,6 +459,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device* InDevice)
     {
         Nvngx_FG::D3D12_Shutdown1(InDevice);
     }
+
+    Reflex2Bridge::ScopedNgxShutdown reflex2ShutdownGuard1 {};
 
     // Added `&& !State::Instance().isShuttingDown` hack for crash on exit
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx12Inited() &&

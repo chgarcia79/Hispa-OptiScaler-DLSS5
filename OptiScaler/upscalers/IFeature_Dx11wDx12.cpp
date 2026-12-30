@@ -1,16 +1,34 @@
 #include <pch.h>
 #include "IFeature_Dx11wDx12.h"
+#include "BridgeWaitRule.h"
 
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/DlssNr_OwnNr.h>
 
 #include <Config.h>
+#include <Util.h>
 
 #include <proxies/DXGI_Proxy.h>
 #include <proxies/D3D12_Proxy.h>
 #include <misc/IdentifyGpu.h>
 
 #include <with_dx12/with_dx12.h>
+
+#include <algorithm>
+#include <array>
+#include <utility>
+
+static void PollDx11BridgeParked()
+{
+    if (State::Instance().isShuttingDown)
+        return;
+
+    if (const auto res = BridgeWait::ParkedObjects().Poll(GetTickCount64()); res.leaked > 0)
+    {
+        LOG_ERROR("A D3D11 bridge's D3D12 work did not finish within {} ms, keeping {} sets of its GPU objects",
+                  BridgeWait::ParkCapMs, res.leaked);
+    }
+}
 
 void IFeature_Dx11wDx12::ResourceBarrier(ID3D12GraphicsCommandList* commandList, ID3D12Resource* resource,
                                          D3D12_RESOURCE_STATES beforeState, D3D12_RESOURCE_STATES afterState)
@@ -83,25 +101,59 @@ bool IFeature_Dx11wDx12::CreateD3D12Objects()
     return true;
 }
 
-void IFeature_Dx11wDx12::ReleaseSharedResources()
+void IFeature_Dx11wDx12::ReleaseSharedResources(bool withFeature)
 {
+    PollDx11BridgeParked();
+
+    // The last upscale can still be running on the GPU; after a context change the fence and values stay so later
+    // waits and the final release continue tracking work queued before it.
+    const auto lastFenceValue =
+        *std::max_element(std::begin(Dx12CommandAllocatorFenceValue), std::end(Dx12CommandAllocatorFenceValue));
+
+    const bool drained = Dx12Fence == nullptr || Dx12FenceEvent == nullptr || lastFenceValue == 0 ||
+                         BridgeWait::Reach(Dx12Fence, Dx12FenceEvent, lastFenceValue, BridgeWait::LateMs);
+    auto* parkFence = Dx12Fence;
+
+    std::array<IUnknown*, DX11WDX12_NUM_OF_BUFFERS * 2 + 1> objects {};
+    HANDLE retiredEvent = nullptr;
+
     for (size_t i = 0; i < DX11WDX12_NUM_OF_BUFFERS; i++)
     {
-        SAFE_RELEASE(Dx12CommandList[i]);
-        SAFE_RELEASE(Dx12CommandAllocator[i]);
-        Dx12CommandAllocatorFenceValue[i] = 0;
+        objects[i * 2] = std::exchange(Dx12CommandList[i], nullptr);
+        objects[i * 2 + 1] = std::exchange(Dx12CommandAllocator[i], nullptr);
     }
 
-    SAFE_RELEASE(Dx12Fence);
-    Dx12FenceValue = 0;
-
-    if (Dx12FenceEvent)
+    if (withFeature)
     {
-        CloseHandle(Dx12FenceEvent);
-        Dx12FenceEvent = nullptr;
+        std::fill(std::begin(Dx12CommandAllocatorFenceValue), std::end(Dx12CommandAllocatorFenceValue), 0);
+        objects[DX11WDX12_NUM_OF_BUFFERS * 2] = std::exchange(Dx12Fence, nullptr);
+        retiredEvent = std::exchange(Dx12FenceEvent, nullptr);
+        Dx12FenceValue = 0;
     }
 
-    // SAFE_RELEASE(Dx12Device);
+    auto retire = [objects, retiredEvent]() mutable
+    {
+        for (auto& obj : objects)
+            SAFE_RELEASE(obj);
+
+        if (retiredEvent != nullptr)
+            CloseHandle(retiredEvent);
+    };
+
+    if (drained)
+    {
+        retire();
+        return;
+    }
+
+    LOG_ERROR("The last D3D12 upscale did not finish, parking its GPU objects until it does");
+    const auto now = GetTickCount64();
+    auto& parked = BridgeWait::ParkedObjects();
+
+    if (withFeature && dx12Feature != nullptr)
+        parked.Park(parkFence, lastFenceValue, BridgeWait::DeleteOnOwnThread(dx12Feature.release(), nullptr), now);
+
+    parked.Park(parkFence, lastFenceValue, retire, now);
 }
 
 bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters)
@@ -157,21 +209,27 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
     }
 
     const auto allocatorFenceValue = Dx12CommandAllocatorFenceValue[frame];
-    if (allocatorFenceValue != 0 && Dx12Fence->GetCompletedValue() < allocatorFenceValue)
+    const auto completedBefore = Dx12Fence->GetCompletedValue();
+    if (allocatorFenceValue != 0 && completedBefore < allocatorFenceValue)
     {
-        result = Dx12Fence->SetEventOnCompletion(allocatorFenceValue, Dx12FenceEvent);
-        if (result != S_OK)
+        const auto waitStart = Util::MillisecondsNow();
+        const bool reached = BridgeWait::Reach(Dx12Fence, Dx12FenceEvent, allocatorFenceValue, BridgeWait::StuckMs);
+        const auto waitMs = Util::MillisecondsNow() - waitStart;
+        const auto completedAfter = Dx12Fence->GetCompletedValue();
+
+        if (waitMs > 50.0)
         {
-            LOG_ERROR("SetEventOnCompletion error for allocator {} fence {}: {:X}", frame, allocatorFenceValue,
-                      (UINT) result);
-            return false;
+            LOG_WARN("Dx11wDx12 allocator wait was slow: {:.3f} ms, slot: {}, required fence: {}, completed: {} -> {}",
+                     waitMs, frame, allocatorFenceValue, completedBefore, completedAfter);
         }
 
-        const auto waitResult = WaitForSingleObject(Dx12FenceEvent, INFINITE);
-        if (waitResult != WAIT_OBJECT_0)
+        if (!reached)
         {
-            LOG_ERROR("WaitForSingleObject failed for allocator {} fence {}: {:X}", frame, allocatorFenceValue,
-                      (UINT) waitResult);
+            // Marks the bridge not-inited so the D3D11 caller picks its fallback in this same call
+            LOG_ERROR("Dx11wDx12 allocator wait failed after {:.3f} ms, slot: {}, required fence: {}, completed: {}, "
+                      "replacing the upscaler",
+                      waitMs, frame, allocatorFenceValue, completedAfter);
+            _workStuck = true;
             return false;
         }
     }
@@ -207,6 +265,9 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 
     if (IsInited())
         return true;
+
+    if (_workStuck)
+        return false;
 
     if (State::Instance().NVNGX_Engine == NVSDK_NGX_ENGINE_TYPE_UNREAL ||
         State::Instance().gameEngine == GameEngineType::Unreal ||
@@ -267,19 +328,25 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
         // Recorded against allocator 0, so allocator 0 must not be reset until this has retired. That
         // is what Dx12CommandAllocatorFenceValue is for, and ProcessDx11Textures already honours it.
         const UINT64 signalled = ++Dx12FenceValue;
+        const bool signalOk = Dx12CommandQueue->Signal(Dx12Fence, signalled) == S_OK;
 
-        if (Dx12CommandQueue->Signal(Dx12Fence, signalled) == S_OK)
+        if (signalOk)
         {
             Dx12CommandAllocatorFenceValue[0] = signalled;
 
-            if (Dx12Fence->GetCompletedValue() < signalled &&
-                Dx12Fence->SetEventOnCompletion(signalled, Dx12FenceEvent) == S_OK)
+            if (!BridgeWait::InitWork(Dx12Fence, Dx12FenceEvent, signalled, BridgeWait::StuckMs, _workStuck))
             {
-                WaitForSingleObject(Dx12FenceEvent, INFINITE);
+                LOG_ERROR("Init: feature creation work did not finish (fence {}), giving this upscaler up", signalled);
+                SetInit(false);
             }
         }
 
-        LOG_INFO("Init: feature creation work submitted and waited on (fence {})", signalled);
+        if (IsInited())
+            LOG_INFO("Init: feature creation work submitted (fence {})", signalled);
+        else if (!_workStuck && signalOk)
+            LOG_WARN("Init: feature creation failed, its recorded work was submitted (fence {})", signalled);
+        else if (!_workStuck)
+            LOG_WARN("Init: feature creation failed, its recorded work was submitted but the signal failed");
     }
     else
     {
@@ -293,6 +360,8 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
+
+    PollDx11BridgeParked();
 
     if (!IsInited())
         return false;
@@ -309,16 +378,18 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
     if (dc != Dx11DeviceContext)
     {
         LOG_WARN("Dx11DeviceContext changed!");
-        ReleaseSharedResources();
-        Dx11DeviceContext = dc;
+        ReleaseSharedResources(false);
 
         if (!CreateD3D12Objects())
         {
-            LOG_ERROR("Failed to recreate Dx11wDx12 D3D12 objects after context change");
+            LOG_ERROR("Failed to recreate Dx11wDx12 D3D12 objects after context change, giving the bridge up");
+            _workStuck = true;
             if (dc != nullptr)
                 dc->Release();
             return false;
         }
+
+        Dx11DeviceContext = dc;
     }
 
     if (dc != nullptr)
@@ -590,6 +661,9 @@ bool IFeature_Dx11wDx12::BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* I
     if (IsInited())
         return true;
 
+    if (_workStuck)
+        return false;
+
     if (!InContext)
     {
         LOG_ERROR("context is null!");
@@ -665,5 +739,5 @@ IFeature_Dx11wDx12::~IFeature_Dx11wDx12()
     if (State::Instance().isShuttingDown)
         return;
 
-    ReleaseSharedResources();
+    ReleaseSharedResources(true);
 }

@@ -20,6 +20,7 @@
 #include <d3d12.h>
 #include <misc/IdentifyGpu.h>
 #include <hooks/Xell_Hooks.h>
+#include <low_latency/Reflex2Bridge.h>
 
 #ifdef LOW_LATENCY_INPUTS
 #include <low_latency/input/input_antilag2.h>
@@ -395,6 +396,9 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         LOG_DEBUG("LocalPresent: Stripping DXGI_PRESENT_ALLOW_TEARING because SyncInterval={} > 0", SyncInterval);
         Flags &= ~DXGI_PRESENT_ALLOW_TEARING;
     }
+
+    if (willPresent && cq != nullptr && !IsHiddenTinySwapchain(pSwapChain, hWnd, isUWP))
+        Reflex2Bridge::OnBeforePresent(pSwapChain, cq, static_cast<uint32_t>(_frameCounter));
 
     // DXVK check, it's here because of upscaler time calculations
     if (IdentifyGpu::getPrimaryGpu().usesDxvk)

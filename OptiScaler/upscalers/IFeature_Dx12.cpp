@@ -7,6 +7,7 @@
 #include "IFeature_Dx12.h"
 #include "DlssSizeRecovery.h"
 #include "State.h"
+#include <low_latency/Reflex2Bridge.h>
 
 void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                                     D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const
@@ -246,6 +247,36 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
     // Upscaler will write to the first active shader, or just output
     InParameters->Set(NVSDK_NGX_Parameter_Output, currentTarget);
+
+    if (Reflex2Bridge::IsEnabledAndAvailable() && Reflex2Bridge::IsD3D12Ready() &&
+        (paramDepth != nullptr || paramMotion != nullptr))
+    {
+        reflex2::UpscalerFrameInputs r2In {};
+        r2In.depth = paramDepth;
+        r2In.depthW = RenderWidth();
+        r2In.depthH = RenderHeight();
+        r2In.depthState = 0u;
+        r2In.mv = paramMotion;
+        r2In.mvW = LowResMV() ? RenderWidth() : DisplayWidth();
+        r2In.mvH = LowResMV() ? RenderHeight() : DisplayHeight();
+        r2In.mvState = 0u;
+        InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &r2In.mvScaleX);
+        InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &r2In.mvScaleY);
+        r2In.renderW = RenderWidth();
+        r2In.renderH = RenderHeight();
+        r2In.outputW = DisplayWidth();
+        r2In.outputH = DisplayHeight();
+        float slFov = 0.0f;
+        if (InParameters->Get("DLSSG.CameraFOV", &slFov) == NVSDK_NGX_Result_Success && slFov > 0.1f)
+            r2In.fovYRad = slFov;
+        if (InParameters->Get("DLSSG.CameraNear", &r2In.nearPlane) != NVSDK_NGX_Result_Success)
+            r2In.nearPlane = Config::Instance()->FsrCameraNear.value_or_default();
+        if (InParameters->Get("DLSSG.CameraFar", &r2In.farPlane) != NVSDK_NGX_Result_Success)
+            r2In.farPlane = Config::Instance()->FsrCameraFar.value_or_default();
+        r2In.depthInverted = DepthInverted();
+        r2In.frameId = static_cast<uint32_t>(State::Instance().frameCount);
+        Reflex2Bridge::OnUpscalerInputs(r2In, InCommandList);
+    }
 
     UpscalerTime->Start(InCommandList);
 

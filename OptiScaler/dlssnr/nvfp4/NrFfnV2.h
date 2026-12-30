@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <string>
 
+namespace NrFourBitPlan { struct Driver; struct Operation; }
 struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 
@@ -68,6 +69,13 @@ void UseSet(unsigned set);
 // Whether the file of `set` for Model A is in the asset folder (kDefaultSet: ffn_v2_trained.bin where Options::trained
 // asks for it), so that an evaluation with that set runs no other weights in its place. On false, *missing names it.
 bool SetComplete(unsigned set, std::string* missing = nullptr);
+// Another model's feed-forward weights: `bin` and `txt` have the layout of ffn_v2_trained.bin and ffn_v2.txt; a small
+// kernel the list names is Model A's, from the asset folder. Puts them on the GPU, once per file, and returns the name
+// NrFourBitPlan::ModelRecords::ffn takes; they stay until ReleaseDevice().
+std::string LoadRecords(const NrFourBitPlan::Driver& driver, ID3D12Device* device, const std::filesystem::path& bin,
+                        const std::filesystem::path& txt);
+// Whether our kernels run this operation: the host then needs no other kernel for it.
+bool Selected(const NrFourBitPlan::Operation& operation);
 // Cumulative failed replacements and unexpected pass-through contracts.
 unsigned long long Faults();
 unsigned long long CompletedWork();

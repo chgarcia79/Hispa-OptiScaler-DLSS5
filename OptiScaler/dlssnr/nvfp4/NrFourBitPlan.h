@@ -21,6 +21,13 @@ struct Driver {
     decltype(&NvAPI_D3D12_DestroyCuFunction) destroyFunction;
     Launch launch;
 };
+// The records of a model that is not Model A (Model B): where its split and transformer records are on the GPU (each in
+// the layout of the family's own, put there by NrNet4::LoadRecords) and the name of its feed-forward weights
+// (NrFfnV2::LoadRecords). They stay until each layer's ReleaseDevice().
+struct ModelRecords {
+    uint64_t split = 0, vit = 0;
+    std::string ffn;
+};
 struct Operation {
     std::shared_ptr<NrNet4::NativeTarget> net;
     std::shared_ptr<NrSwin4::NativeTarget> swin;
@@ -32,6 +39,7 @@ struct Operation {
     unsigned weightSet = ~0u;
     int swinSlot = -1;
     uint64_t record = 0, blend = 0;
+    std::shared_ptr<const ModelRecords> model;  // null: Model A, on the layers' own files
 };
 // A null function is a logical operation. Only this CPU pipeline receives one. The last
 // stage resolves an explicit base kernel or rejects the operation before driver submission.
@@ -40,6 +48,8 @@ inline NvAPI_Status Reject(const char* reason) {
     if (current) current->failure = reason;
     return NVAPI_ERROR;
 }
+// The records of the operation's own model; null for Model A.
+inline const ModelRecords* Model() { return current ? current->model.get() : nullptr; }
 inline unsigned WeightSet(unsigned fallback) { return current ? current->weightSet : fallback; }
 inline bool Paused(bool paused) { return !current && paused; }
 struct Scope {

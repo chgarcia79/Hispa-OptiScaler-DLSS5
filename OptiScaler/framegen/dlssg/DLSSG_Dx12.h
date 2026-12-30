@@ -57,12 +57,12 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     DLSSG_Dx12() : IFGFeature_Dx12(), IFGFeature()
     {
         if (StreamlineProxy::Module() == nullptr)
-            StreamlineProxy::LoadStreamline();
+            StreamlineProxy::LoadStreamline(StreamlineStartGate::kBoundedWait);
 
         if (StreamlineProxy::Module() != nullptr && !StreamlineProxy::IsD3D12Inited() &&
             State::Instance().currentD3D12Device != nullptr)
         {
-            StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device);
+            StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device, StreamlineStartGate::kBoundedWait);
         }
     }
 

@@ -1,8 +1,12 @@
 #include <pch.h>
 
 #include "IFeature_VkwDx12.h"
+#include "BridgeWaitRule.h"
 
 #include <Config.h>
+#include <array>
+#include <utility>
+#include <vector>
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/DlssNr_OwnNr.h>
 #include <SysUtils.h>
@@ -36,6 +40,18 @@
             handle = VK_NULL_HANDLE;                                                                                   \
         }                                                                                                              \
     } while ((void) 0, 0)
+
+static void PollVkBridgeParked()
+{
+    if (State::Instance().isShuttingDown)
+        return;
+
+    if (const auto res = BridgeWait::ParkedObjects().Poll(GetTickCount64()); res.leaked > 0)
+    {
+        LOG_ERROR("A Vulkan bridge's D3D12 work did not finish within {} ms, keeping {} sets of its GPU objects",
+                  BridgeWait::ParkCapMs, res.leaked);
+    }
+}
 
 void IFeature_VkwDx12::SetVkObjectName(VkDevice device, VkObjectType objectType, uint64_t objectHandle,
                                        const char* name)
@@ -992,9 +1008,19 @@ bool IFeature_VkwDx12::ProcessVulkanTextures(VkCommandBuffer InCmdList, const NV
     uint64_t lastFrameToWaitFor = (_frameCount > 1) ? (_frameCount - 1) : 0;
     if (Dx12Fence->GetCompletedValue() < lastFrameToWaitFor)
     {
-        // Only wait for N-1 frame, not current frame
-        Dx12Fence->SetEventOnCompletion(lastFrameToWaitFor, Dx12FenceEvent);
-        WaitForSingleObject(Dx12FenceEvent, INFINITE);
+        // Bounded wait for N-1 frame so a hung GPU or unsignalled interop fence never freezes the game thread
+        const auto late = BridgeWait::WaitForLateUpscale(
+            _abortedWaits,
+            [&](uint32_t ms) { return BridgeWait::Reach(Dx12Fence, Dx12FenceEvent, lastFrameToWaitFor, ms); },
+            []() -> size_t { return 0; });
+
+        if (late.stuck)
+        {
+            LOG_ERROR("Previous upscale is stuck, replacing the upscaler");
+            _workStuck = true;
+            State::Instance().changeBackend[Handle()->Id] = true;
+            return false;
+        }
     }
 
     Dx12CommandAllocator[frame]->Reset();
@@ -1731,9 +1757,142 @@ bool IFeature_VkwDx12::CopyBackOutput()
     return true;
 }
 
+bool IFeature_VkwDx12::FinishPendingWork()
+{
+    if (Dx12CommandQueue != nullptr && Dx12Fence != nullptr && Dx12FenceEvent != nullptr && _frameCount > 0 &&
+        Dx12CommandQueue->Signal(Dx12Fence, _frameCount + 1) == S_OK)
+    {
+        return BridgeWait::Reach(Dx12Fence, Dx12FenceEvent, _frameCount + 1, BridgeWait::LateMs);
+    }
+
+    return true;
+}
+
+void IFeature_VkwDx12::ParkSharedResources()
+{
+    LOG_ERROR("The D3D12 queue did not finish, parking the upscaler's GPU objects until it does");
+
+    const uint64_t targetFence = _frameCount + 1;
+    auto* parkFence = Dx12Fence;
+    const auto now = GetTickCount64();
+
+    const std::array<VK_TEXTURE2D_RESOURCE_C, 6> resources { vkColor, vkMv, vkOut, vkDepth, vkReactive, vkExp };
+    for (auto* r : { &vkColor, &vkMv, &vkOut, &vkDepth, &vkReactive, &vkExp })
+        *r = {};
+
+    std::vector<QUERY_INDEX_BUFFERS> cmdBuffers;
+    for (const auto& [idx, b] : VulkanQueueCommandBuffers)
+        cmdBuffers.push_back(b);
+    VulkanQueueCommandBuffers.clear();
+
+    std::array<VkSemaphore, VKDX12_BUFFER_COUNT * 2> semaphores {};
+    std::array<ID3D12Fence*, VKDX12_BUFFER_COUNT> copyFences {};
+    std::array<HANDLE, VKDX12_BUFFER_COUNT> copyHandles {};
+    std::array<ID3D12GraphicsCommandList*, VKDX12_BUFFER_COUNT> lists {};
+    std::array<ID3D12CommandAllocator*, VKDX12_BUFFER_COUNT> allocators {};
+
+    for (size_t i = 0; i < VKDX12_BUFFER_COUNT; i++)
+    {
+        semaphores[i * 2] = std::exchange(vkSemaphoreTextureCopy[i], VK_NULL_HANDLE);
+        semaphores[i * 2 + 1] = std::exchange(vkSemaphoreCopyBack[i], VK_NULL_HANDLE);
+        copyFences[i] = std::exchange(dx12FenceTextureCopy[i], nullptr);
+        copyHandles[i] = std::exchange(vkSHForTextureCopy[i], NULL);
+        lists[i] = std::exchange(Dx12CommandList[i], nullptr);
+        allocators[i] = std::exchange(Dx12CommandAllocator[i], nullptr);
+    }
+
+    auto* queue = std::exchange(Dx12CommandQueue, nullptr);
+    auto* fenceToRelease = std::exchange(Dx12Fence, nullptr);
+    HANDLE fenceEvent = std::exchange(Dx12FenceEvent, nullptr);
+    VkDevice vkDev = VulkanDevice;
+
+    const std::array<ResourceCopy_Vk*, 7> copies { ColorCopy.release(),    VelocityCopy.release(), DepthCopy.release(),
+                                                   ReactiveCopy.release(), ExpCopy.release(),      OutCopy.release(),
+                                                   OutCopy2.release() };
+    DepthTransfer_Vk* dt = DT.release();
+
+    auto& parked = BridgeWait::ParkedObjects();
+
+    if (dx12Feature != nullptr)
+        parked.Park(parkFence, targetFence, BridgeWait::DeleteOnOwnThread(dx12Feature.release(), nullptr), now);
+
+    parked.Park(
+        parkFence, targetFence,
+        [vkDev, resources, cmdBuffers = std::move(cmdBuffers), semaphores, copyFences, copyHandles, lists, allocators,
+         queue, fenceToRelease, fenceEvent, copies, dt]() mutable
+        {
+            if (vkDev != VK_NULL_HANDLE && !State::Instance().isShuttingDown)
+            {
+                for (auto& r : resources)
+                {
+                    if (r.VkSharedImage != VK_NULL_HANDLE)
+                        vkDestroyImage(vkDev, r.VkSharedImage, nullptr);
+                    if (r.VkSharedImageView != VK_NULL_HANDLE)
+                        vkDestroyImageView(vkDev, r.VkSharedImageView, nullptr);
+                    if (r.VkSharedMemory != VK_NULL_HANDLE)
+                        vkFreeMemory(vkDev, r.VkSharedMemory, nullptr);
+                }
+
+                for (auto& b : cmdBuffers)
+                {
+                    for (size_t i = 0; i < VKDX12_BUFFER_COUNT; i++)
+                    {
+                        if (b.VulkanBarrierCommandBuffer[i] != VK_NULL_HANDLE &&
+                            b.VulkanBarrierCommandPool[i] != VK_NULL_HANDLE)
+                            vkFreeCommandBuffers(vkDev, b.VulkanBarrierCommandPool[i], 1,
+                                                 &b.VulkanBarrierCommandBuffer[i]);
+                        if (b.VulkanBarrierCommandPool[i] != VK_NULL_HANDLE)
+                            vkDestroyCommandPool(vkDev, b.VulkanBarrierCommandPool[i], nullptr);
+
+                        if (b.VulkanCopyCommandBuffer[i] != VK_NULL_HANDLE &&
+                            b.VulkanCopyCommandPool[i] != VK_NULL_HANDLE)
+                            vkFreeCommandBuffers(vkDev, b.VulkanCopyCommandPool[i], 1, &b.VulkanCopyCommandBuffer[i]);
+                        if (b.VulkanCopyCommandPool[i] != VK_NULL_HANDLE)
+                            vkDestroyCommandPool(vkDev, b.VulkanCopyCommandPool[i], nullptr);
+                    }
+                }
+
+                for (auto sem : semaphores)
+                    if (sem != VK_NULL_HANDLE)
+                        vkDestroySemaphore(vkDev, sem, nullptr);
+            }
+
+            for (auto* copy : copies)
+                delete copy;
+            delete dt;
+
+            for (auto& r : resources)
+            {
+                SAFE_RELEASE(r.Dx12Resource);
+                SAFE_CLOSE_HANDLE(r.SharedHandle);
+            }
+
+            for (size_t i = 0; i < VKDX12_BUFFER_COUNT; i++)
+            {
+                SAFE_RELEASE(copyFences[i]);
+                SAFE_CLOSE_HANDLE(copyHandles[i]);
+                SAFE_RELEASE(lists[i]);
+                SAFE_RELEASE(allocators[i]);
+            }
+
+            SAFE_RELEASE(queue);
+            SAFE_RELEASE(fenceToRelease);
+            SAFE_CLOSE_HANDLE(fenceEvent);
+        },
+        now);
+}
+
 void IFeature_VkwDx12::ReleaseSharedResources()
 {
     LOG_FUNC();
+
+    PollVkBridgeParked();
+
+    if (!FinishPendingWork())
+    {
+        ParkSharedResources();
+        return;
+    }
 
     // Release Vulkan resources
     SAFE_DESTROY_VK(vkDestroyImage, VulkanDevice, vkColor.VkSharedImage, nullptr);
@@ -1995,8 +2154,13 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
 {
     LOG_FUNC();
 
+    PollVkBridgeParked();
+
     if (IsInited())
         return true;
+
+    if (_workStuck)
+        return false;
 
     VulkanInstance = InInstance;
     VulkanPhysicalDevice = InPD;
@@ -2100,14 +2264,22 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
 
                 if (done != nullptr)
                 {
-                    if (initFence->SetEventOnCompletion(1, done) == S_OK)
-                        WaitForSingleObject(done, INFINITE);
-
-                    CloseHandle(done);
+                    if (BridgeWait::InitWork(initFence, done, 1, BridgeWait::StuckMs, _workStuck))
+                    {
+                        CloseHandle(done);
+                    }
+                    else
+                    {
+                        // Evaluate would reset allocator 0 under the running work; park the event until signalled
+                        LOG_ERROR("Init: feature creation work did not finish, giving this upscaler up");
+                        SetInit(false);
+                        BridgeWait::ParkedObjects().Park(initFence, 1, [done]() { CloseHandle(done); });
+                    }
                 }
             }
 
-            LOG_INFO("Init: feature creation work submitted and waited on");
+            if (IsInited())
+                LOG_INFO("Init: feature creation work submitted and waited on");
         }
 
         SAFE_RELEASE(initFence);
@@ -2124,6 +2296,8 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
 bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
+
+    PollVkBridgeParked();
 
     if (!IsInited())
         return false;

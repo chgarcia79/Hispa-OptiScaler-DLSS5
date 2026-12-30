@@ -80,8 +80,9 @@ inline constexpr bool IsEqualLUID(LUID luid1, LUID luid2)
 
 class IdentifyGpu
 {
-    inline static bool hasD3d12Capabilities = false;
-    inline static std::mutex mutex {};
+    inline static std::atomic<bool> hasD3d12Capabilities = false;
+    inline static std::mutex mutex {};       // Protects cache only; never held during GPU detection
+    inline static std::mutex detectMutex {}; // Ensures at most one thread runs GPU detection at a time
     inline static std::vector<GpuInformation> cache {};
 
     static std::vector<GpuInformation> checkGpuInfo();

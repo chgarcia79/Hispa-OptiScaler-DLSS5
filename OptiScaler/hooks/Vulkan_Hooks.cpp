@@ -8,6 +8,7 @@
 
 #include <menu/menu_overlay_vk.h>
 #include <proxies/KernelBase_Proxy.h>
+#include <proxies/Streamline_Proxy.h>
 #include <upscaler_time/UpscalerTime_Vk.h>
 
 #include <misc/FrameLimit.h>
@@ -178,7 +179,7 @@ static VkResult hkvkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, cons
 
     if (result == VK_SUCCESS)
     {
-        if (!State::Instance().creatingD3DDevice)
+        if (!State::Instance().creatingD3DDevice && !StreamlineProxy::IsInitializing())
         {
             State::Instance().VulkanInstance = *pInstance;
             LOG_DEBUG("State::Instance().VulkanInstance captured: {0:X}", (UINT64) State::Instance().VulkanInstance);
@@ -209,6 +210,15 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
                                  const VkAllocationCallbacks* pAllocator, VkDevice* pDevice)
 {
     LOG_FUNC();
+
+    // If another thread is starting OptiScaler's own Streamline session right now, wait out that load (bounded to 5 s)
+    // before entering driver device creation so concurrent slInit / NGX module loads do not race vkCreateDevice.
+    if (State::Instance().activeFgOutput == FGOutput::DLSSG && !State::Instance().vulkanSkipHooks &&
+        !State::Instance().creatingD3DDevice && !StreamlineProxy::IsInitializing() &&
+        State::Instance().d3d12Devices.empty())
+    {
+        StreamlineProxy::WaitForOtherLoad();
+    }
 
     VkDeviceCreateInfo localCreteInfo {};
     memcpy(&localCreteInfo, pCreateInfo, sizeof(VkDeviceCreateInfo));
@@ -406,7 +416,7 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
 
     if (result == VK_SUCCESS && Config::Instance()->OverlayMenu.value_or_default())
     {
-        if (!State::Instance().vulkanSkipHooks)
+        if (!State::Instance().vulkanSkipHooks && !StreamlineProxy::IsInitializing())
         {
             // Disabled to prevent unnecessary object release
             // MenuOverlayVk::DestroyVulkanObjects(false);

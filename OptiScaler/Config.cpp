@@ -644,6 +644,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrExposureChurnGuard.set_from_config(readBool("DlssNr", "ExposureChurnGuard"));
             if (auto cl = readInt("DlssNr", "ExposureChurnLimit"); cl.has_value())
                 DlssNrExposureChurnLimit.set_from_config(std::clamp(cl.value(), 32, 512));
+            DlssNrNativeFgReflexPassthrough.set_from_config(readBool("DlssNr", "NativeFgReflexPassthrough"));
+            if (DlssNrNativeFgReflexPassthrough.value_or_default() && !FGNativePassthrough.has_value())
+                FGNativePassthrough.set_volatile_value(true);
             UseGenericAppIdWithDlss.set_from_config(readBool("DLSS", "UseGenericAppIdWithDlss"));
 
             RenderPresetOverride.set_from_config(readBool("DLSS", "RenderPresetOverride"));
@@ -1173,6 +1176,59 @@ bool Config::Reload(std::filesystem::path iniPath)
             // DMFG is a mess with our reflex implementations, disable by default
             if (FGDLSSGOverrideForceDMFG.value_or_default() && !FN_ForceReflex.has_value())
                 FN_ForceReflex.set_volatile_value(ForceReflex::ForceDisable);
+
+            if (auto llIn = readString("fakenvapi", "LowLatencyInput"); llIn.has_value())
+            {
+                if (lstrcmpiA(llIn->c_str(), "game") == 0 || lstrcmpiA(llIn->c_str(), "none") == 0)
+                    LowLatencyInput.set_from_config(LowLatencyInput::None);
+                else if (lstrcmpiA(llIn->c_str(), "reflex") == 0)
+                    LowLatencyInput.set_from_config(LowLatencyInput::Reflex);
+                else if (lstrcmpiA(llIn->c_str(), "antilag2") == 0)
+                    LowLatencyInput.set_from_config(LowLatencyInput::AntiLag2);
+                else if (lstrcmpiA(llIn->c_str(), "xell") == 0)
+                    LowLatencyInput.set_from_config(LowLatencyInput::XeLL);
+                else if (lstrcmpiA(llIn->c_str(), "uelowlatency") == 0)
+                    LowLatencyInput.set_from_config(LowLatencyInput::UeLowLatency);
+            }
+        }
+
+        // Reflex 2 Frame Warp (optiscaler-reflex2 v0.7.3)
+        {
+            if (auto en = readBool("Reflex2", "Enabled"); en.has_value())
+                Reflex2Enabled.set_from_config(en);
+            else
+                Reflex2Enabled.set_from_config(readBool("Reflex2", "FrameWarp"));
+
+            if (auto cs = readInt("Reflex2", "CameraSource"); cs.has_value())
+                Reflex2CameraSource.set_from_config(std::clamp(cs.value(), 0, 2));
+            if (auto da = readFloat("Reflex2", "DrawAhead"); da.has_value() && std::isfinite(da.value()))
+                Reflex2DrawAhead.set_from_config(std::clamp(da.value(), 0.0f, 1.0f));
+            if (auto gm = readFloat("Reflex2", "FirstPersonGunMaskMeters"); gm.has_value() && std::isfinite(gm.value()))
+                Reflex2FirstPersonGunMaskMeters.set_from_config(std::clamp(gm.value(), 0.0f, 2.0f));
+            else if (auto gmLegacy = readFloat("Reflex2", "GunMaskDistanceMeters");
+                     gmLegacy.has_value() && std::isfinite(gmLegacy.value()))
+                Reflex2FirstPersonGunMaskMeters.set_from_config(std::clamp(gmLegacy.value(), 0.0f, 2.0f));
+            Reflex2ThirdPersonCharMask.set_from_config(readBool("Reflex2", "ThirdPersonCharMask"));
+            Reflex2AutoStaticHud.set_from_config(readBool("Reflex2", "AutoStaticHud"));
+            if (auto mp = readInt("Reflex2", "MirrorEdgePadPx"); mp.has_value())
+                Reflex2MirrorEdgePadPx.set_from_config(std::clamp((mp.value() + 4) & ~7, 0, 128));
+            if (auto tm = readInt("Reflex2", "FgTimingMode"); tm.has_value())
+                Reflex2FgTimingMode.set_from_config(std::clamp(tm.value(), 0, 2));
+            Reflex2UseHudless.set_from_config(readBool("Reflex2", "UseHudless"));
+            Reflex2ForceHudlessIn1x.set_from_config(readBool("Reflex2", "ForceHudlessIn1x"));
+            if (auto lr = readFloat("Reflex2", "LatencyReduction"); lr.has_value() && std::isfinite(lr.value()))
+                Reflex2LatencyReduction.set_from_config(std::clamp(lr.value(), 0.0f, 1.0f));
+            if (auto id = readFloat("Reflex2", "InputDelayMs"); id.has_value() && std::isfinite(id.value()))
+                Reflex2InputDelayMs.set_from_config(std::clamp(id.value(), 0.0f, 30.0f));
+            if (auto ma = readFloat("Reflex2", "MaxAngleDeg"); ma.has_value() && std::isfinite(ma.value()))
+                Reflex2MaxAngleDeg.set_from_config(std::clamp(ma.value(), 2.0f, 30.0f));
+            Reflex2EdgeBlur.set_from_config(readBool("Reflex2", "EdgeBlur"));
+            if (auto eb = readFloat("Reflex2", "EdgeBlurStrength"); eb.has_value() && std::isfinite(eb.value()))
+                Reflex2EdgeBlurStrength.set_from_config(std::clamp(eb.value(), 0.1f, 1.5f));
+            if (auto oz = readFloat("Reflex2", "OverscanZoomIn"); oz.has_value() && std::isfinite(oz.value()))
+                Reflex2OverscanZoomIn.set_from_config(std::clamp(oz.value(), 0.0f, 0.15f));
+            Reflex2AutoSensitivity.set_from_config(readBool("Reflex2", "AutoSensitivity"));
+            Reflex2SkipWhenCameraStill.set_from_config(readBool("Reflex2", "SkipWhenCameraStill"));
         }
 
         // Inputs
@@ -1878,6 +1934,8 @@ bool Config::SaveIni()
                  GetBoolValue(Instance()->DlssNrExposureChurnGuard.value_for_config()).c_str());
     ini.SetValue("DlssNr", "ExposureChurnLimit",
                  GetIntValue(Instance()->DlssNrExposureChurnLimit.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "NativeFgReflexPassthrough",
+                 GetBoolValue(Instance()->DlssNrNativeFgReflexPassthrough.value_for_config()).c_str());
         ini.SetValue("DLSS", "RenderPresetOverride",
                      GetBoolValue(Instance()->RenderPresetOverride.value_for_config()).c_str());
         ini.SetValue("DLSS", "RenderPresetForAll",
@@ -2322,6 +2380,58 @@ bool Config::SaveIni()
         ini.SetValue("fakenvapi", "LatencyFlexMode",
                      GetIntValue(Instance()->FN_LatencyFlexMode.value_for_config()).c_str());
         ini.SetValue("fakenvapi", "ForceReflex", GetIntValue(Instance()->FN_ForceReflex.value_for_config()).c_str());
+        std::string llInputStr = "auto";
+        if (auto llHeld = Instance()->LowLatencyInput.value_for_config(); llHeld.has_value())
+        {
+            if (llHeld.value() == LowLatencyInput::None)
+                llInputStr = "game";
+            else if (llHeld.value() == LowLatencyInput::Reflex)
+                llInputStr = "reflex";
+            else if (llHeld.value() == LowLatencyInput::AntiLag2)
+                llInputStr = "antilag2";
+            else if (llHeld.value() == LowLatencyInput::XeLL)
+                llInputStr = "xell";
+            else if (llHeld.value() == LowLatencyInput::UeLowLatency)
+                llInputStr = "uelowlatency";
+        }
+        ini.SetValue("fakenvapi", "LowLatencyInput", llInputStr.c_str());
+    }
+
+    // Reflex 2 Frame Warp
+    {
+        ini.SetValue("Reflex2", "Enabled", GetBoolValue(Instance()->Reflex2Enabled.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "CameraSource",
+                     GetIntValue(Instance()->Reflex2CameraSource.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "DrawAhead",
+                     GetFloatValue(Instance()->Reflex2DrawAhead.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "FirstPersonGunMaskMeters",
+                     GetFloatValue(Instance()->Reflex2FirstPersonGunMaskMeters.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "ThirdPersonCharMask",
+                     GetBoolValue(Instance()->Reflex2ThirdPersonCharMask.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "AutoStaticHud",
+                     GetBoolValue(Instance()->Reflex2AutoStaticHud.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "MirrorEdgePadPx",
+                     GetIntValue(Instance()->Reflex2MirrorEdgePadPx.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "FgTimingMode",
+                     GetIntValue(Instance()->Reflex2FgTimingMode.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "UseHudless", GetBoolValue(Instance()->Reflex2UseHudless.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "ForceHudlessIn1x",
+                     GetBoolValue(Instance()->Reflex2ForceHudlessIn1x.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "LatencyReduction",
+                     GetFloatValue(Instance()->Reflex2LatencyReduction.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "InputDelayMs",
+                     GetFloatValue(Instance()->Reflex2InputDelayMs.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "MaxAngleDeg",
+                     GetFloatValue(Instance()->Reflex2MaxAngleDeg.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "EdgeBlur", GetBoolValue(Instance()->Reflex2EdgeBlur.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "EdgeBlurStrength",
+                     GetFloatValue(Instance()->Reflex2EdgeBlurStrength.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "OverscanZoomIn",
+                     GetFloatValue(Instance()->Reflex2OverscanZoomIn.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "AutoSensitivity",
+                     GetBoolValue(Instance()->Reflex2AutoSensitivity.value_for_config()).c_str());
+        ini.SetValue("Reflex2", "SkipWhenCameraStill",
+                     GetBoolValue(Instance()->Reflex2SkipWhenCameraStill.value_for_config()).c_str());
     }
 
     // inputs

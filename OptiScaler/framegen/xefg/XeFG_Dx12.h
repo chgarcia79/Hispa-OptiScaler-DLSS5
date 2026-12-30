@@ -7,6 +7,8 @@
 #include <proxies/XeLL_Proxy.h>
 #include <proxies/XeFG_Proxy.h>
 
+#include "XeFG_UiComposition.h"
+#include "XeFG_DynamicCount.h"
 #include "shaders/depth_invert/DI_Dx12.h"
 
 #include <xell.h>
@@ -51,6 +53,9 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
     bool _infiniteDepth = false;
     std::optional<bool> _haveHudless = std::nullopt;
     bool _uiComposition = false;
+    xefg::UiCompositionPolicy _uiPolicy {};
+    xefg::DynamicCountPolicy _dynamicCount {};
+    bool _applyingUserCount = false;
     uint64_t _lastResetFrame = 0;
 
     // Menu request waiting for the game's present thread; -1 = none.
@@ -88,6 +93,8 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
     xefg_swapchain_d3d12_resource_data_t GetResourceData(FG_ResourceType type, int index = -1);
 
     float QueryDisplayRefreshHz();
+    bool UiCompositionWanted() const;
+    void SetUiComposition(bool enable);
     void SyncForceUiRecomposition();
     void SyncSceneChangeThreshold();
     bool IsGameDrivenMfg() const;

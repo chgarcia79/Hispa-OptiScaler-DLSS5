@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <string>
 
+namespace NrFourBitPlan { struct Operation; }
 struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 
@@ -92,6 +93,12 @@ void EndEvaluation(ID3D12GraphicsCommandList* commands) noexcept;
 // Checker-only: after a fence, write full/base/final/unpooled stored bytes captured
 // when NR_VIT_POOL_PROBE is set. No probe work/resources without that environment flag.
 void WritePoolProbe(ID3D12Device* device, const std::filesystem::path& path);
+// Another model's records of the split or the transformer family: `file` has the layout of <family>4.bin (its size is
+// checked). Puts them on the GPU, once per file, and returns their address; they stay until ReleaseDevice().
+uint64_t LoadRecords(ID3D12Device* device, Family family, const std::filesystem::path& file);
+// Whether a kernel of ours runs this operation (its family is loaded and its group is switched on): the host then needs
+// no other kernel for it.
+bool Selected(const NrFourBitPlan::Operation& operation);
 std::string Status(bool counters = false);
 void SetLog(void (*log)(const char* line));
 }

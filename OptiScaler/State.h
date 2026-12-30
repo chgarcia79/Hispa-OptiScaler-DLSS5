@@ -371,6 +371,7 @@ class State
 
     static UINT GetOwner()
     {
+        std::scoped_lock lock(_checksMutex);
         _lastOwner++;
         return _lastOwner;
     }
@@ -382,16 +383,18 @@ class State
     /// <param name="dllName">Lower case dll name without `.dll` at the end. Leave blank for skipping all dll's</param>
     static void DisableChecks(UINT owner, std::string dllName = "")
     {
+        std::scoped_lock lock(_checksMutex);
         // if (_skipOwner == 0 || _skipOwner < owner)
         //{
         _skipOwner = owner;
-        _skipChecks = true;
+        _skipChecks.store(true, std::memory_order_release);
         _skipDllName[_skipOwner] = dllName;
         //}
     };
 
     static void EnableChecks(UINT owner)
     {
+        std::scoped_lock lock(_checksMutex);
         _skipDllName.erase(_skipOwner);
 
         // if (_skipOwner == owner)
@@ -406,42 +409,46 @@ class State
             _skipOwner = 0;
         }
 
-        _skipChecks = (_skipOwner != 0);
+        _skipChecks.store(_skipOwner != 0, std::memory_order_release);
         //}
     };
 
     static void DisableServeOriginal(UINT owner)
     {
+        std::scoped_lock lock(_checksMutex);
         if (_serveOwner == 0 || _serveOwner == owner)
         {
-            _serveOriginal = false;
+            _serveOriginal.store(false, std::memory_order_release);
             _skipOwner = 0;
         }
     };
 
     static void EnableServeOriginal(UINT owner)
     {
+        std::scoped_lock lock(_checksMutex);
         if (_serveOwner == 0 || _serveOwner == owner)
         {
-            _serveOriginal = true;
+            _serveOriginal.store(true, std::memory_order_release);
             _skipOwner = owner;
         }
     };
 
-    static bool SkipDllChecks() { return _skipChecks; }
+    static bool SkipDllChecks() { return _skipChecks.load(std::memory_order_acquire); }
     static std::string SkipDllName()
     {
+        std::scoped_lock lock(_checksMutex);
         return _skipOwner == 0 ? "" : (_skipDllName.contains(_skipOwner) ? _skipDllName[_skipOwner] : "");
     }
-    static bool ServeOriginal() { return _serveOriginal; }
+    static bool ServeOriginal() { return _serveOriginal.load(std::memory_order_acquire); }
 
   private:
-    inline static bool _skipChecks = false;
+    inline static std::mutex _checksMutex;
+    inline static std::atomic<bool> _skipChecks = false;
     inline static std::map<UINT, std::string> _skipDllName;
     inline static UINT _skipOwner = 0;
     inline static UINT _lastOwner = 0;
 
-    inline static bool _serveOriginal = false;
+    inline static std::atomic<bool> _serveOriginal = false;
     inline static UINT _serveOwner = 0;
 
     State() = default;

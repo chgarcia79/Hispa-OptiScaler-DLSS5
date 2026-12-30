@@ -2,6 +2,7 @@
 #include "IFeature_Dx11.h"
 
 #include "IFeature_Dx12.h"
+#include "BridgeWaitRule.h"
 
 #include <with_dx12/dx11_with_dx12.h>
 
@@ -14,6 +15,8 @@
 class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 {
   private:
+    bool _workStuck = false;
+
     template <typename F, typename Default> auto CallFeature(F&& f, Default&& def)
     {
         if (auto feature = dx12Feature.get(); feature)
@@ -54,7 +57,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                          D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState);
 
-    void ReleaseSharedResources();
+    void ReleaseSharedResources(bool withFeature = false);
 
     bool BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* InContext, NVSDK_NGX_Parameter* InParameters);
 
@@ -142,7 +145,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     };
     bool IsInited() override
     {
-        return CallFeature([](auto f) { return f->IsInited(); }, bool {});
+        return BridgeWait::Inited(_workStuck, CallFeature([](auto f) { return f->IsInited(); }, bool {}));
     }
     float Sharpness() override
     {

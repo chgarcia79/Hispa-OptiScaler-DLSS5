@@ -11,7 +11,11 @@
 #include "nvapi/NvApiHooks.h"
 
 #include "detours/detours.h"
+#include <dlssnr/DlssNr_DirectSrEnlarger.h>
 
+#include <Psapi.h>
+
+#include <algorithm>
 #include <filesystem>
 #include <list>
 #include <mutex>
@@ -512,6 +516,50 @@ struct NvngxModule
 
 class NVNGXProxy
 {
+  public:
+    typedef uint32_t (*PFN_NVSDK_NGX_GetSnippetVersion)(void);
+
+    // Returns the packed version (NVSDK_NGX_GetSnippetVersion) of the highest DLSS SR module currently loaded in the
+    // process (game's nvngx_dlss.dll, [Libraries] override, or NVIDIA driver NGX store). 0 = none loaded or unreadable.
+    static uint32_t LoadedDlssSnippetVersion()
+    {
+        std::vector<HMODULE> modules(1024);
+        DWORD needed = 0;
+        const auto byteSize = [&] { return static_cast<DWORD>(modules.size() * sizeof(HMODULE)); };
+
+        if (!K32EnumProcessModules(GetCurrentProcess(), modules.data(), byteSize(), &needed))
+            return 0;
+
+        if (needed > byteSize())
+        {
+            modules.resize(needed / sizeof(HMODULE));
+            if (!K32EnumProcessModules(GetCurrentProcess(), modules.data(), byteSize(), &needed))
+                return 0;
+        }
+
+        modules.resize((std::min)(modules.size(), static_cast<size_t>(needed / sizeof(HMODULE))));
+
+        std::wstring configured;
+        if (const auto& library = Config::Instance()->NVNGX_DLSS_Library; library.has_value())
+            configured = std::filesystem::path(library.value()).filename().wstring();
+
+        uint32_t highest = 0;
+        for (const auto mod : modules)
+        {
+            wchar_t path[1024] {};
+            if (GetModuleFileNameW(mod, path, static_cast<DWORD>(std::size(path))) == 0 ||
+                !DlssNr::DirectSrEnlarger::IsDlssSrModulePath(path, configured))
+                continue;
+
+            const auto getVer = (PFN_NVSDK_NGX_GetSnippetVersion) KernelBaseProxy::GetProcAddress_()(
+                mod, "NVSDK_NGX_GetSnippetVersion");
+            if (getVer != nullptr)
+                highest = (std::max)(highest, getVer());
+        }
+
+        return highest;
+    }
+
   private:
     inline static NvngxModule _module;
 

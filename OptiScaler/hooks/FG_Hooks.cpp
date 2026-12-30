@@ -9,6 +9,8 @@
 #include <inputs/FG/FSR3_Dx12_FG.h>
 #include <inputs/FG/FfxApi_Dx12_FG.h>
 
+#include <with_dx12/with_dx12.h>
+
 #include <hudfix/Hudfix_Dx12.h>
 #include <resource_tracking/ResTrack_Dx12.h>
 
@@ -30,6 +32,7 @@ static UINT64 resizeFenceValue = 0;
 static HANDLE resizeFenceEvent = nullptr;
 static IUnknown* oldSwapChain = nullptr;
 static ID3D12CommandQueue* currentCommandQueue = nullptr;
+static ID3D12CommandQueue* s_dlssgSwapchainQueue = nullptr;
 static bool _forcedHdrForXeFG = false;
 static HANDLE _semaphore = nullptr;
 
@@ -37,11 +40,39 @@ static HANDLE _semaphore = nullptr;
 inline static std::vector<void*> oldBackBuffers;
 #endif
 
-static bool CheckForFGStatus()
+// Keeps State::currentCommandQueue on the queue Streamline created the real DLSS-G swapchain on.
+// When a preserved DLSS-G swapchain is reused (e.g. game switches FSR FG on/off), the outer call overwrote
+// currentCommandQueue with the game's queue; handing that queue to RTSS / D3D11On12 caused 0x887A002B device removal.
+static void TrackDlssgSwapchainQueue(IDXGISwapChain* previous, IDXGISwapChain* created)
 {
-    // Need to check overlay menu parameter, goes to places it shouldn't go
-    // if (!Config::Instance()->OverlayMenu.value_or_default())
-    //    return false;
+    auto& state = State::Instance();
+    if (state.activeFgOutput != FGOutput::DLSSG)
+        return;
+
+    const bool reused =
+        Config::Instance()->FGPreserveSwapChain.value_or_default() && previous != nullptr && previous == created;
+
+    if (!reused)
+    {
+        s_dlssgSwapchainQueue = state.currentCommandQueue;
+        return;
+    }
+
+    if (s_dlssgSwapchainQueue != nullptr && state.currentCommandQueue != s_dlssgSwapchainQueue)
+    {
+        LOG_INFO("Reused DLSS-G swapchain: tracked queue {:X} -> {:X}", (size_t) state.currentCommandQueue,
+                 (size_t) s_dlssgSwapchainQueue);
+
+        if (state.currentD3D12Device != nullptr)
+            WithDx12::SetD3D12Objects(state.currentD3D12Device, s_dlssgSwapchainQueue, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        else
+            state.currentCommandQueue = s_dlssgSwapchainQueue;
+    }
+}
+
+static bool CheckForFGStatus(bool& streamlineBusy)
+{
+    streamlineBusy = false;
 
     if (State::Instance().activeFgInput == FGInput::NoFG || State::Instance().activeFgInput == FGInput::NvngxFG)
         return false;
@@ -69,8 +100,16 @@ static bool CheckForFGStatus()
         Config::Instance()->FGOutput.set_volatile_value(FGOutput::NoFG);
         State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
     }
-    else if (State::Instance().activeFgOutput == FGOutput::DLSSG && !StreamlineProxy::LoadStreamline())
+    // Missing files switch the output off for good, so another thread's load is waited for (bounded to 5 s)
+    else if (State::Instance().activeFgOutput == FGOutput::DLSSG &&
+             !StreamlineProxy::LoadStreamline(StreamlineStartGate::kBoundedWait, &streamlineBusy))
     {
+        if (streamlineBusy)
+        {
+            LOG_WARN("Streamline can't be used right now, no DLSSG for this swapchain");
+            return false;
+        }
+
         ImGui::InsertNotification(
             { ImGuiToastType::Error, 20000, "Can't init DLSSG Output\nAre you missing the streamline folder?" });
 
@@ -94,9 +133,11 @@ static bool CheckForFGStatus()
 HRESULT FGHooks::CreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc,
                                  IDXGISwapChain** ppSwapChain)
 {
-    if (!CheckForFGStatus())
+    bool streamlineBusy = false;
+    if (!CheckForFGStatus(streamlineBusy))
     {
-        LOG_WARN("Can't init FG Feature or invalid FGOutput setting!");
+        if (!streamlineBusy)
+            LOG_WARN("Can't init FG Feature or invalid FGOutput setting!");
         return E_NOINTERFACE;
     }
 
@@ -176,7 +217,11 @@ HRESULT FGHooks::CreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, DXGI
             oldSwapChain = State::Instance().currentFGSwapchain;
         }
 
+        auto* previousSwapchain = State::Instance().currentFGSwapchain;
         scResult = fg->CreateSwapchain(pFactory, cq, pDesc, ppSwapChain, true);
+
+        if (scResult)
+            TrackDlssgSwapchainQueue(previousSwapchain, *ppSwapChain);
 
         if (Config::Instance()->FGDontUseSwapchainBuffers.value_or_default())
             State::Instance().skipHeapCapture = false;
@@ -205,9 +250,11 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
                                         DXGI_SWAP_CHAIN_DESC1* pDesc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
                                         IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain)
 {
-    if (!CheckForFGStatus())
+    bool streamlineBusy = false;
+    if (!CheckForFGStatus(streamlineBusy))
     {
-        LOG_WARN("Can't init FG Feature or invalid FGOutput setting!");
+        if (!streamlineBusy)
+            LOG_WARN("Can't init FG Feature or invalid FGOutput setting!");
         return E_NOINTERFACE;
     }
 
@@ -288,7 +335,11 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
             oldSwapChain = State::Instance().currentFGSwapchain;
         }
 
+        auto* previousSwapchain = State::Instance().currentFGSwapchain;
         scResult = fg->CreateSwapchain1(pFactory, cq, hWnd, pDesc, pFullscreenDesc, ppSwapChain, true);
+
+        if (scResult)
+            TrackDlssgSwapchainQueue(previousSwapchain, (IDXGISwapChain*) *ppSwapChain);
 
         if (Config::Instance()->FGDontUseSwapchainBuffers.value_or_default())
             State::Instance().skipHeapCapture = false;
@@ -371,9 +422,22 @@ void FGHooks::ClearFGSwapchain(IUnknown* pSwapChain)
         }
     }
 
+    // When a wrapped swapchain around a preserved DLSS-G swapchain is released (e.g. game toggling FSR FG),
+    // keep currentFGSwapchain tracked so hkFGRelease still preserves it and CreateSwapChain* reuses it via ResizeBuffers.
+    if (pSwapChain != nullptr && State::Instance().activeFgOutput == FGOutput::DLSSG &&
+        Config::Instance()->FGPreserveSwapChain.value_or_default() && !State::Instance().isShuttingDown &&
+        State::Instance().currentFG != nullptr && _primaryFGSwapchain != nullptr)
+    {
+        LOG_INFO("Keeping preserved DLSS-G swapchain {:X} tracked across wrapped swapchain release",
+                 (size_t) _primaryFGSwapchain);
+        return;
+    }
+
     _primaryFGSwapchain = nullptr;
     _primaryFGUnknown = nullptr;
     State::Instance().currentFGSwapchain = nullptr;
+    if (pSwapChain == nullptr)
+        s_dlssgSwapchainQueue = nullptr;
 }
 
 bool FGHooks::IsForeignSwapChain(IDXGISwapChain* pSwapChain)

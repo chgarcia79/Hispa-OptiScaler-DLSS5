@@ -19,6 +19,7 @@
 
 #include <nvsdk_ngx_vk.h>
 #include "IFeature_Dx12.h"
+#include "BridgeWaitRule.h"
 
 #define VKDX12_BUFFER_COUNT 2
 
@@ -84,6 +85,8 @@ class IFeature_VkwDx12 : public virtual IFeature_Vk
     ID3D12Fence* dx12FenceTextureCopy[VKDX12_BUFFER_COUNT] {};
     HANDLE vkSHForTextureCopy[VKDX12_BUFFER_COUNT] {};
     ULONG _fenceValue = 0;
+    uint32_t _abortedWaits = 0;
+    bool _workStuck = false;
 
     // Copy shaders
     std::unique_ptr<ResourceCopy_Vk> ColorCopy = nullptr;
@@ -120,6 +123,8 @@ class IFeature_VkwDx12 : public virtual IFeature_Vk
     bool CreateSharedFenceSemaphore();
 
     void ReleaseSharedResources();
+    bool FinishPendingWork();
+    void ParkSharedResources();
     void ReleaseSyncResources();
 
     template <typename F, typename Default> auto CallFeature(F&& f, Default&& def)
@@ -203,8 +208,9 @@ class IFeature_VkwDx12 : public virtual IFeature_Vk
     };
     bool IsInited() override
     {
-        return CallFeature([](auto f) { return f->IsInited(); }, bool {});
+        return BridgeWait::Inited(_workStuck, CallFeature([](auto f) { return f->IsInited(); }, bool {}));
     }
+    bool WorkStuck() const { return _workStuck; }
     float Sharpness() override
     {
         return CallFeature([](auto f) { return f->Sharpness(); }, float {});

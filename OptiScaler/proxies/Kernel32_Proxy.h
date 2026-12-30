@@ -8,7 +8,7 @@
 #include "Ntdll_Proxy.h"
 #include "KernelBase_Proxy.h"
 
-#include <detours/detours.h>
+#include "DetourPublish.h"
 
 // List of functions to proxy
 #define PROXY_FUNCTIONS(X)                                                                                             \
@@ -67,13 +67,10 @@ class Kernel32Proxy
 
     // Hook_FreeLibrary
 #define DEFINE_HOOK(name)                                                                                              \
-    static PFN_##name Hook_##name(PVOID method)                                                                        \
+    static PFN_##name Hook_##name(PVOID method, PFN_##name* original = nullptr)                                        \
     {                                                                                                                  \
         auto addr = name##_Hooked();                                                                                   \
-        DetourTransactionBegin();                                                                                      \
-        DetourUpdateThread(GetCurrentThread());                                                                        \
-        DetourAttach(&(PVOID&) addr, method);                                                                          \
-        auto detourResult = DetourTransactionCommit();                                                                 \
+        auto detourResult = AttachAndPublish(addr, method, original, &_##name);                                        \
         if (detourResult != NO_ERROR)                                                                                  \
         {                                                                                                              \
             LOG_ERROR("Failed to hook: {:X}", detourResult);                                                           \

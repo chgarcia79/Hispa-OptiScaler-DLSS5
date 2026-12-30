@@ -19,6 +19,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +44,13 @@ struct Options {
     unsigned layout = 3109;
     std::filesystem::path trace, report;
     std::filesystem::path timing;       // NR_HOST_TIMING: GPU microseconds per launch (lab)
+    // The four-bit host with a model that is not Model A (Model B): `records` then holds FP8 records of every launch and
+    // these files hold the four-bit ones, in the layouts of split4.bin, vit4.bin, ffn_v2_trained.bin and ffn_v2.txt.
+    // Launches no four-bit layer runs take the kernels of `kernels`, or of `fp8Kernels` (sm120) where those have none.
+    // The fused four-bit Swin blocks stay off: they carry Model A's weights.
+    struct ModelFiles { std::filesystem::path split, vit, ffn, ffnList; };
+    std::optional<ModelFiles> model;
+    std::filesystem::path fp8Kernels;
     bool callerTracksGpuLifetime = false; // Caller holds the host until its command lists can no longer execute.
 };
 // NR_HOST_* keys; throws on malformed values. `exeDir` gives the defaults (<exe>/nvfp4/host/...).
@@ -51,6 +59,8 @@ Options FromEnvironment(const std::filesystem::path& exeDir);
 bool Requested(ID3D12Device* device = nullptr);
 // NVFP4 on RTX 50. Standalone Original can select an FP8 equivalent for individual layers.
 Options FourBitOptions(const std::filesystem::path& assets, bool allowMixedOriginal);
+// NVFP4 Model B (Preset B small network, RTX 50 sm120, #506): 4-bit split/vit/ffn_v2 + FP8 sm120 fused Swin & pre/post.
+Options FourBitModelBOptions(const std::filesystem::path& assets, const std::filesystem::path& modelBFolder, unsigned modelBSet);
 // INT8 uses the GPU's architecture and the kernels, plan and quantized records in int8/.
 Options Int8Options(const std::filesystem::path& folder);
 // INT8 Model B (Preset B small network, #454): kernels from int8Folder, modelB_i8.plan and int8_set<n> records from modelBFolder.

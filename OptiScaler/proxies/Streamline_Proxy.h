@@ -7,6 +7,7 @@
 
 #include <proxies/Ntdll_Proxy.h>
 #include <proxies/KernelBase_Proxy.h>
+#include <proxies/StreamlineStartGate.h>
 #include <hooks/Streamline_Hooks.h>
 #include <hooks/LibraryLoad_Hooks.h>
 #include <nvapi/NvApiHooks.h>
@@ -16,6 +17,8 @@
 #include <sl_dlss_g.h>
 #include <sl_reflex.h>
 
+#include <atomic>
+#include <chrono>
 #include <mutex>
 
 #pragma comment(lib, "Version.lib")
@@ -66,9 +69,15 @@ class StreamlineProxy
     typedef decltype(&slPCLSetMarker) PFN_slPCLSetMarker;
     typedef decltype(&slPCLSetOptions) PFN_slPCLSetOptions;
 
-    static HMODULE Module() { return _dll; }
+    // Null until the functions are filled: another thread may still be loading it
+    static HMODULE Module() { return _loaded.load(std::memory_order_acquire) ? _dll : nullptr; }
 
     static bool IsOwnStreamlineLoadingOnThisThread() { return _inOwnStreamlineLoad; }
+
+    static bool IsInitializing()
+    {
+        return (_isInitializing.load(std::memory_order_acquire) || _inOwnStreamlineLoad) && !_startGate.IsDead();
+    }
 
     // PR #68: Ensure NVAPI is hooked BEFORE OptiScaler starts its own Streamline session (slInit),
     // otherwise nvapi64.dll loaded during slInit runs unhooked (missing DRS/arch/Reflex/NR hooks).
@@ -86,34 +95,86 @@ class StreamlineProxy
         LibraryLoadHooks::LoadNvApi();
     }
 
-    static bool LoadStreamline()
+    // busy: false means only that another call is starting Streamline right now (or a fault ended an earlier start)
+    static bool LoadStreamline(std::chrono::milliseconds wait = StreamlineStartGate::kNoWait, bool* busy = nullptr)
     {
-        std::lock_guard<std::recursive_mutex> lock(_initMutex);
-        if (_dll != nullptr)
+        return Start(_loaded, wait, "load", [] { return LoadUnderGate(); }, busy);
+    }
+
+    // Waits out another thread's load for callers that get no second try (swapchain / device creation)
+    static void WaitForOtherLoad()
+    {
+        if (!_loaded.load(std::memory_order_acquire) &&
+            !_startGate.WaitIdle(_loaded, StreamlineStartGate::kBoundedWait))
+        {
+            LOG_ERROR("Streamline is still being loaded by another thread after {} ms, not waiting any longer",
+                      StreamlineStartGate::kBoundedWait.count());
+        }
+    }
+
+  private:
+    template <typename StartFn>
+    static bool Start(std::atomic_bool& ready, std::chrono::milliseconds wait, const char* what, StartFn&& start,
+                      bool* busy = nullptr)
+    {
+        const auto outcome = _startGate.StartOnce(ready, wait, std::forward<StartFn>(start));
+        const bool sameThread = outcome == StreamlineStartGate::Outcome::BusySameThread;
+        const bool otherThread = outcome == StreamlineStartGate::Outcome::BusyOtherThread;
+        const bool dead = outcome == StreamlineStartGate::Outcome::Dead;
+
+        if (busy != nullptr)
+            *busy = sameThread || otherThread || dead;
+
+        static std::atomic_bool logged { false };
+        static std::atomic_bool loggedDead { false };
+
+        if (dead && !loggedDead.exchange(true))
+            LOG_ERROR("Streamline {}: refused, a fault ended an earlier start of Streamline. Restart the game", what);
+        else if (otherThread && wait > StreamlineStartGate::kNoWait)
+            LOG_ERROR("Streamline {}: another thread's start did not end within {} ms, giving up", what, wait.count());
+        else if ((sameThread || otherThread) && !logged.exchange(true))
+            LOG_INFO("Streamline {}: skipped, {} is starting Streamline", what,
+                     sameThread ? "this thread" : "another thread");
+
+        return outcome == StreamlineStartGate::Outcome::Ready;
+    }
+
+    static bool LoadUnderGate()
+    {
+        if (_loaded.load(std::memory_order_acquire))
             return true;
 
-        ScopedOwnStreamlineLoad scopedLoad {};
-
-        std::filesystem::path localSlPath(Config::Instance()->MainDllPath.value());
-        localSlPath = localSlPath / L"streamline"; // Hardcoded streamline folder
-
-        std::filesystem::path slInterposerPath = localSlPath / L"sl.interposer.dll";
-        LOG_INFO(L"Trying to load sl.interposer.dll from dll path: {}", slInterposerPath.wstring());
-        _dll = NtdllProxy::LoadLibraryExW_Ldr(slInterposerPath.c_str(), NULL, NULL);
-
-        if (_dll != nullptr)
+        // Kept when its functions were not found: a retry looks again without taking another reference
+        if (_dll == nullptr)
         {
-            State::Instance().optiSlInterposer = _dll;
-            auto slCommonPath = localSlPath / L"sl.common.dll";
-            State::Instance().optiSlCommon = NtdllProxy::LoadLibraryExW_Ldr(slCommonPath.c_str(), NULL, NULL);
-            auto dlssgPath = localSlPath / L"nvngx_dlssg.dll"; // TODO: maybe some search?
-            State::Instance().optiDLSSG = NtdllProxy::LoadLibraryExW_Ldr(dlssgPath.c_str(), NULL, NULL);
+            ScopedOwnStreamlineLoad scopedLoad {};
 
-            return HookStreamline(_dll);
+            std::filesystem::path localSlPath(Config::Instance()->MainDllPath.value());
+            localSlPath = localSlPath / L"streamline"; // Hardcoded streamline folder
+
+            std::filesystem::path slInterposerPath = localSlPath / L"sl.interposer.dll";
+            LOG_INFO(L"Trying to load sl.interposer.dll from dll path: {}", slInterposerPath.wstring());
+            _dll = NtdllProxy::LoadLibraryExW_Ldr(slInterposerPath.c_str(), NULL, NULL);
+
+            if (_dll != nullptr)
+            {
+                State::Instance().optiSlInterposer = _dll;
+                auto slCommonPath = localSlPath / L"sl.common.dll";
+                State::Instance().optiSlCommon = NtdllProxy::LoadLibraryExW_Ldr(slCommonPath.c_str(), NULL, NULL);
+                auto dlssgPath = localSlPath / L"nvngx_dlssg.dll";
+                State::Instance().optiDLSSG = NtdllProxy::LoadLibraryExW_Ldr(dlssgPath.c_str(), NULL, NULL);
+            }
         }
 
-        return false;
+        if (_dll == nullptr || !HookStreamline(_dll))
+            return false;
+
+        // Wakes any waiter for load right away; slInit may follow under the same gate hold
+        _startGate.Publish(_loaded);
+        return true;
     }
+
+  public:
 
     static bool HookStreamline(HMODULE slModule)
     {
@@ -297,159 +358,194 @@ class StreamlineProxy
         return _slVersion;
     }
 
-    static bool InitWithD3D12(ID3D12Device* device)
+    static bool InitWithD3D12(ID3D12Device* device, std::chrono::milliseconds wait = StreamlineStartGate::kNoWait)
     {
-        std::lock_guard<std::recursive_mutex> lock(_initMutex);
-        if (_isD3D12Inited)
-            return true;
+        return Start(_isD3D12Inited, wait, "D3D12 init", [device] { return StartD3D12(device); });
+    }
 
+    static bool InitWithD3D11(ID3D11Device* device, std::chrono::milliseconds wait = StreamlineStartGate::kNoWait)
+    {
+        return Start(_isD3D11Inited, wait, "D3D11 init", [device] { return StartD3D11(device); });
+    }
+
+  private:
+    struct ScopedInitializingFlag
+    {
+        ScopedInitializingFlag() { _isInitializing.store(true, std::memory_order_release); }
+        ~ScopedInitializingFlag() { _isInitializing.store(false, std::memory_order_release); }
+    };
+
+    template <typename InitFn> static bool InitOnce(StreamlineStartGate::Api api, InitFn&& init)
+    {
+        const auto initedFor = _startGate.InitedFor();
+        if (initedFor != StreamlineStartGate::Api::None && initedFor != api)
+        {
+            LOG_ERROR("Streamline is already initialized for another API");
+            return false;
+        }
+        return _startGate.InitOnce(api, std::forward<InitFn>(init));
+    }
+
+    static bool NoteInitResult(sl::Result result)
+    {
+        if (result == sl::Result::eErrorExceptionHandler)
+        {
+            LOG_ERROR("slInit ended in a fault Streamline caught. Restart the game");
+            _startGate.MarkDead();
+        }
+        return result == sl::Result::eOk;
+    }
+
+    static bool StartD3D12(ID3D12Device* device)
+    {
         EnsureNvApiHookedBeforeOwnStreamline();
 
-        if (!StreamlineProxy::LoadStreamline())
+        if (!LoadUnderGate())
             return false;
 
-        sl::Preferences pref;
+        const bool inited = InitOnce(
+            StreamlineStartGate::Api::D3D12,
+            []
+            {
+                sl::Preferences pref;
 
 #if _DEBUG
-        pref.showConsole = true;
+                pref.showConsole = true;
 #endif
-        pref.logMessageCallback = &slLogCallback;
-        pref.logLevel = sl::LogLevel::eVerbose;
+                pref.logMessageCallback = &slLogCallback;
+                pref.logLevel = sl::LogLevel::eVerbose;
 
-        sl::Feature featuresToLoad[] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
+                sl::Feature featuresToLoad[] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
 
-        pref.applicationId = 0x0F71CA1E;
-        pref.featuresToLoad = featuresToLoad;
-        pref.numFeaturesToLoad = static_cast<uint32_t>(std::size(featuresToLoad));
-        pref.renderAPI = sl::RenderAPI::eD3D12;
+                pref.applicationId = 0x0F71CA1E;
+                pref.featuresToLoad = featuresToLoad;
+                pref.numFeaturesToLoad = static_cast<uint32_t>(std::size(featuresToLoad));
+                pref.renderAPI = sl::RenderAPI::eD3D12;
 
-        pref.flags |= sl::PreferenceFlags::eUseManualHooking;
-        pref.flags |= sl::PreferenceFlags::eUseFrameBasedResourceTagging;
-        pref.flags |= sl::PreferenceFlags::eUseDXGIFactoryProxy;
-        pref.flags &= ~sl::PreferenceFlags::eAllowOTA;
-        pref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
+                pref.flags |= sl::PreferenceFlags::eUseManualHooking;
+                pref.flags |= sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+                pref.flags |= sl::PreferenceFlags::eUseDXGIFactoryProxy;
+                pref.flags &= ~sl::PreferenceFlags::eAllowOTA;
+                pref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
 
-        auto exePath = Util::ExePath().remove_filename();
-        auto nvngxDlssPath = Util::FindFilePath(exePath, "nvngx_dlss.dll");
-        auto nvngxDlssDPath = Util::FindFilePath(exePath, "nvngx_dlssd.dll");
-        auto nvngxDlssGPath = Util::FindFilePath(exePath, "nvngx_dlssg.dll");
-        auto nvngxDlssNrPath = Util::FindFilePath(exePath, "nvngx_dlssnr.dll");
+                auto exePath = Util::ExePath().remove_filename();
+                auto nvngxDlssPath = Util::FindFilePath(exePath, "nvngx_dlss.dll");
+                auto nvngxDlssDPath = Util::FindFilePath(exePath, "nvngx_dlssd.dll");
+                auto nvngxDlssGPath = Util::FindFilePath(exePath, "nvngx_dlssg.dll");
+                auto nvngxDlssNrPath = Util::FindFilePath(exePath, "nvngx_dlssnr.dll");
 
-        std::vector<std::wstring> pathStorage;
+                std::vector<std::wstring> pathStorage;
 
-        std::filesystem::path mainDllPath(Config::Instance()->MainDllPath.value());
-        mainDllPath = mainDllPath / L"streamline";
-        pathStorage.push_back(mainDllPath.wstring());
+                std::filesystem::path mainDllPath(Config::Instance()->MainDllPath.value());
+                mainDllPath = mainDllPath / L"streamline";
+                pathStorage.push_back(mainDllPath.wstring());
 
-        if (nvngxDlssGPath.has_value())
-            pathStorage.push_back(nvngxDlssGPath.value().parent_path().wstring());
+                if (nvngxDlssGPath.has_value())
+                    pathStorage.push_back(nvngxDlssGPath.value().parent_path().wstring());
 
-        if (nvngxDlssPath.has_value())
-            pathStorage.push_back(nvngxDlssPath.value().parent_path().wstring());
+                if (nvngxDlssPath.has_value())
+                    pathStorage.push_back(nvngxDlssPath.value().parent_path().wstring());
 
-        if (nvngxDlssDPath.has_value())
-            pathStorage.push_back(nvngxDlssDPath.value().parent_path().wstring());
+                if (nvngxDlssDPath.has_value())
+                    pathStorage.push_back(nvngxDlssDPath.value().parent_path().wstring());
 
-        if (Config::Instance()->DLSSFeaturePath.has_value())
-            pathStorage.push_back(Config::Instance()->DLSSFeaturePath.value());
+                if (Config::Instance()->DLSSFeaturePath.has_value())
+                    pathStorage.push_back(Config::Instance()->DLSSFeaturePath.value());
 
-        if (nvngxDlssNrPath.has_value())
-            pathStorage.push_back(nvngxDlssNrPath.value().parent_path().wstring());
+                if (nvngxDlssNrPath.has_value())
+                    pathStorage.push_back(nvngxDlssNrPath.value().parent_path().wstring());
 
-        // Streamline makes a copy of those
-        std::vector<const wchar_t*> paths;
-        paths.reserve(pathStorage.size());
+                std::vector<const wchar_t*> paths;
+                paths.reserve(pathStorage.size());
+                for (const auto& path : pathStorage)
+                    paths.push_back(path.c_str());
 
-        for (const auto& path : pathStorage)
-            paths.push_back(path.c_str());
+                pref.pathsToPlugins = paths.data();
+                pref.numPathsToPlugins = (uint32_t) paths.size();
 
-        pref.pathsToPlugins = paths.data();
-        pref.numPathsToPlugins = (uint32_t) paths.size();
-
-        sl::Result initResult = sl::Result::eErrorNotInitialized;
-        {
-            ScopedOwnStreamlineLoad scopedLoad {};
-            initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
-        }
-
-        if (initResult == sl::Result::eOk)
-        {
-            State::Instance().optiSlDLSSG = StreamlineProxy::HookStreamlineDLSSG();
-            State::Instance().optiSlReflex = StreamlineProxy::HookStreamlineReflex();
-            State::Instance().optiSlPCL = StreamlineProxy::HookStreamlinePCL();
-
-            if (State::Instance().gameQuirks & GameQuirk::CreateSLOnThe2ndDevice)
-            {
-                // slSetD3DDevice moved to hkD3D12CreateDevice
-                _isD3D12Inited = true;
-            }
-            else
-            {
-                auto result = _slSetD3DDevice(device);
-                if (result == sl::Result::eOk)
+                sl::Result initResult = sl::Result::eErrorNotInitialized;
                 {
-                    auto reflexConst = sl::ReflexOptions {};
-                    reflexConst.mode = sl::ReflexMode::eOff;
-                    reflexConst.useMarkersToOptimize = false;
-
-                    result = _slReflexSetOptions(reflexConst);
-                    _isD3D12Inited = result == sl::Result::eOk;
+                    ScopedInitializingFlag initFlag {};
+                    ScopedOwnStreamlineLoad scopedLoad {};
+                    initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
                 }
-            }
-        }
 
-        return _isD3D12Inited;
-    }
+                if (!NoteInitResult(initResult))
+                    return false;
 
-    static bool InitWithD3D11(ID3D11Device* device)
-    {
-        std::lock_guard<std::recursive_mutex> lock(_initMutex);
-        if (_isD3D11Inited)
-            return true;
+                State::Instance().optiSlDLSSG = StreamlineProxy::HookStreamlineDLSSG();
+                State::Instance().optiSlReflex = StreamlineProxy::HookStreamlineReflex();
+                State::Instance().optiSlPCL = StreamlineProxy::HookStreamlinePCL();
+                return true;
+            });
 
-        EnsureNvApiHookedBeforeOwnStreamline();
-
-        if (!StreamlineProxy::LoadStreamline())
+        if (!inited)
             return false;
 
-        sl::Preferences pref;
+        if (State::Instance().gameQuirks & GameQuirk::CreateSLOnThe2ndDevice)
+            return true;
 
-        pref.applicationId = 0x1337AFF;
+        auto result = _slSetD3DDevice(device);
+        if (result != sl::Result::eOk)
+            return false;
 
-#if _DEBUG
-        pref.showConsole = true;
-#endif
-        pref.logMessageCallback = &slLogCallback;
-        pref.logLevel = sl::LogLevel::eVerbose;
-
-        sl::Feature featuresToLoad[] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
-
-        pref.featuresToLoad = featuresToLoad;
-        pref.numFeaturesToLoad = static_cast<uint32_t>(std::size(featuresToLoad));
-        pref.renderAPI = sl::RenderAPI::eD3D12;
-
-        pref.flags |= sl::PreferenceFlags::eUseManualHooking;
-        pref.flags |= sl::PreferenceFlags::eUseFrameBasedResourceTagging;
-
-        sl::Result initResult = sl::Result::eErrorNotInitialized;
-        {
-            ScopedOwnStreamlineLoad scopedLoad {};
-            initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
-        }
-
-        if (initResult == sl::Result::eOk)
-        {
-            StreamlineProxy::HookStreamlineDLSSG();
-            StreamlineProxy::SetD3DDevice()(device);
-            _isD3D11Inited = true;
-        }
-
-        return _isD3D11Inited;
+        auto reflexConst = sl::ReflexOptions {};
+        reflexConst.mode = sl::ReflexMode::eOff;
+        reflexConst.useMarkersToOptimize = false;
+        return _slReflexSetOptions(reflexConst) == sl::Result::eOk;
     }
 
-    static bool IsD3D11Inited() { return _isD3D11Inited; }
+    static bool StartD3D11(ID3D11Device* device)
+    {
+        EnsureNvApiHookedBeforeOwnStreamline();
 
-    static bool IsD3D12Inited() { return _isD3D12Inited; }
+        if (!LoadUnderGate())
+            return false;
+
+        const bool inited = InitOnce(
+            StreamlineStartGate::Api::D3D11,
+            []
+            {
+                sl::Preferences pref;
+                pref.applicationId = 0x1337AFF;
+
+#if _DEBUG
+                pref.showConsole = true;
+#endif
+                pref.logMessageCallback = &slLogCallback;
+                pref.logLevel = sl::LogLevel::eVerbose;
+
+                sl::Feature featuresToLoad[] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL };
+
+                pref.featuresToLoad = featuresToLoad;
+                pref.numFeaturesToLoad = static_cast<uint32_t>(std::size(featuresToLoad));
+                pref.renderAPI = sl::RenderAPI::eD3D12;
+
+                pref.flags |= sl::PreferenceFlags::eUseManualHooking;
+                pref.flags |= sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+
+                sl::Result initResult = sl::Result::eErrorNotInitialized;
+                {
+                    ScopedInitializingFlag initFlag {};
+                    ScopedOwnStreamlineLoad scopedLoad {};
+                    initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
+                }
+
+                return NoteInitResult(initResult);
+            });
+
+        if (!inited)
+            return false;
+
+        StreamlineProxy::HookStreamlineDLSSG();
+        StreamlineProxy::SetD3DDevice()(device);
+        return true;
+    }
+
+  public:
+    static bool IsD3D11Inited() { return _isD3D11Inited.load(std::memory_order_acquire); }
+
+    static bool IsD3D12Inited() { return _isD3D12Inited.load(std::memory_order_acquire); }
 
     static PFN_slInit Init() { return _slInit; }
     static PFN_slShutdown Shutdown() { return _slShutdown; }
@@ -488,10 +584,13 @@ class StreamlineProxy
 
   private:
     inline static HMODULE _dll = nullptr;
+    inline static StreamlineStartGate _startGate;
+    inline static std::atomic_bool _loaded { false };
     inline static feature_version _slVersion {};
     inline static bool _isInited = false;
-    inline static bool _isD3D11Inited = false;
-    inline static bool _isD3D12Inited = false;
+    inline static std::atomic_bool _isD3D11Inited { false };
+    inline static std::atomic_bool _isD3D12Inited { false };
+    inline static std::atomic_bool _isInitializing { false };
 
     // Interposer
     inline static PFN_slInit _slInit = nullptr;
@@ -557,7 +656,6 @@ class StreamlineProxy
         }
     };
 
-    inline static std::recursive_mutex _initMutex;
     inline static thread_local bool _inOwnStreamlineLoad = false;
 
     inline static void slLogCallback(sl::LogType type, const char* msg)

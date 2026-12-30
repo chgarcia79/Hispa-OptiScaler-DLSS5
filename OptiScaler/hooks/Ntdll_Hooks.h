@@ -47,7 +47,7 @@ class NtdllHooks
         if (ModuleHandle == nullptr)
             return STATUS_INVALID_PARAMETER;
 
-        if (ModuleFileName == nullptr || ModuleFileName->Length == 0)
+        if (ModuleFileName == nullptr || ModuleFileName->Length == 0 || ModuleFileName->Buffer == nullptr)
             return o_LdrLoadDll(PathToFile, Flags, ModuleFileName, ModuleHandle);
 
         std::wstring_view name(ModuleFileName->Buffer, ModuleFileName->Length / sizeof(wchar_t));
@@ -104,7 +104,7 @@ class NtdllHooks
         if (ModuleHandle == nullptr)
             return STATUS_INVALID_PARAMETER;
 
-        if (ModuleFileName == nullptr || ModuleFileName->Length == 0)
+        if (ModuleFileName == nullptr || ModuleFileName->Length == 0 || ModuleFileName->Buffer == nullptr)
             return o_NtLoadDll(PathToFile, Flags, ModuleFileName, ModuleHandle);
 
         std::wstring_view name(ModuleFileName->Buffer, ModuleFileName->Length / sizeof(wchar_t));
@@ -120,7 +120,7 @@ class NtdllHooks
             return o_NtLoadDll(PathToFile, Flags, ModuleFileName, ModuleHandle);
 
         std::wstring_view path;
-        if (PathToFile == nullptr || PathToFile->Length == 0)
+        if (PathToFile == nullptr || PathToFile->Length == 0 || PathToFile->Buffer == nullptr)
             path = name;
         else
             path = std::wstring_view(PathToFile->Buffer, PathToFile->Length / sizeof(wchar_t));
@@ -201,15 +201,15 @@ class NtdllHooks
             return;
 
         if (o_RtlGetVersion == nullptr)
-            o_RtlGetVersion = NtdllProxy::Hook_RtlGetVersion(hkRtlGetVersion);
+            o_RtlGetVersion = NtdllProxy::Hook_RtlGetVersion(hkRtlGetVersion, &o_RtlGetVersion);
 
         // if (o_NtLoadDll == nullptr)
-        //     o_NtLoadDll = NtdllProxy::Hook_NtLoadDll(hkNtLoadDll);
+        //     o_NtLoadDll = NtdllProxy::Hook_NtLoadDll(hkNtLoadDll, &o_NtLoadDll);
 
         if (o_LdrLoadDll == nullptr)
-            o_LdrLoadDll = NtdllProxy::Hook_LdrLoadDll(hkLdrLoadDll);
+            o_LdrLoadDll = NtdllProxy::Hook_LdrLoadDll(hkLdrLoadDll, &o_LdrLoadDll);
 
         if (o_LdrUnloadDll == nullptr)
-            o_LdrUnloadDll = NtdllProxy::Hook_LdrUnloadDll(hkLdrUnloadDll);
+            o_LdrUnloadDll = NtdllProxy::Hook_LdrUnloadDll(hkLdrUnloadDll, &o_LdrUnloadDll);
     }
 };

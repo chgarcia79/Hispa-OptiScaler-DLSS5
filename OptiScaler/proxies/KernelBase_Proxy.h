@@ -2,7 +2,7 @@
 
 #include "SysUtils.h"
 
-#include <detours/detours.h>
+#include "DetourPublish.h"
 
 class KernelBaseProxy
 {
@@ -88,14 +88,11 @@ class KernelBaseProxy
         return (PFN_GetModuleHandleExW) KernelBaseProxy::GetProcAddress_()(_dll, "GetModuleHandleExW");
     }
 
-    static PFN_FreeLibrary Hook_FreeLibrary(PVOID method)
+    static PFN_FreeLibrary Hook_FreeLibrary(PVOID method, PFN_FreeLibrary* original = nullptr)
     {
         auto addr = FreeLibrary_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_FreeLibrary);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -106,14 +103,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_LoadLibraryA Hook_LoadLibraryA(PVOID method)
+    static PFN_LoadLibraryA Hook_LoadLibraryA(PVOID method, PFN_LoadLibraryA* original = nullptr)
     {
         auto addr = LoadLibraryA_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_LoadLibraryA);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -124,14 +118,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_LoadLibraryW Hook_LoadLibraryW(PVOID method)
+    static PFN_LoadLibraryW Hook_LoadLibraryW(PVOID method, PFN_LoadLibraryW* original = nullptr)
     {
         auto addr = LoadLibraryW_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_LoadLibraryW);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -142,14 +133,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_LoadLibraryExA Hook_LoadLibraryExA(PVOID method)
+    static PFN_LoadLibraryExA Hook_LoadLibraryExA(PVOID method, PFN_LoadLibraryExA* original = nullptr)
     {
         auto addr = LoadLibraryExA_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_LoadLibraryExA);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -160,14 +148,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_LoadLibraryExW Hook_LoadLibraryExW(PVOID method)
+    static PFN_LoadLibraryExW Hook_LoadLibraryExW(PVOID method, PFN_LoadLibraryExW* original = nullptr)
     {
         auto addr = LoadLibraryExW_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_LoadLibraryExW);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -178,14 +163,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_GetProcAddress Hook_GetProcAddress(PVOID method)
+    static PFN_GetProcAddress Hook_GetProcAddress(PVOID method, PFN_GetProcAddress* original = nullptr)
     {
         auto addr = GetProcAddress_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_GetProcAddress);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -196,14 +178,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_GetModuleHandleA Hook_GetModuleHandleA(PVOID method)
+    static PFN_GetModuleHandleA Hook_GetModuleHandleA(PVOID method, PFN_GetModuleHandleA* original = nullptr)
     {
         auto addr = GetModuleHandleA_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_GetModuleHandleA);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -214,14 +193,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_GetModuleHandleW Hook_GetModuleHandleW(PVOID method)
+    static PFN_GetModuleHandleW Hook_GetModuleHandleW(PVOID method, PFN_GetModuleHandleW* original = nullptr)
     {
         auto addr = GetModuleHandleW_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_GetModuleHandleW);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -232,14 +208,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_GetModuleHandleExA Hook_GetModuleHandleExA(PVOID method)
+    static PFN_GetModuleHandleExA Hook_GetModuleHandleExA(PVOID method, PFN_GetModuleHandleExA* original = nullptr)
     {
         auto addr = GetModuleHandleExA_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_GetModuleHandleExA);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -250,14 +223,11 @@ class KernelBaseProxy
         return addr;
     }
 
-    static PFN_GetModuleHandleExW Hook_GetModuleHandleExW(PVOID method)
+    static PFN_GetModuleHandleExW Hook_GetModuleHandleExW(PVOID method, PFN_GetModuleHandleExW* original = nullptr)
     {
         auto addr = GetModuleHandleExW_Hooked();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &_GetModuleHandleExW);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);

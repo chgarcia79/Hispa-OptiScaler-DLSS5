@@ -23,7 +23,9 @@
 #include "DlssNr_MenuDiagnosticsSection.h"
 #include "DlssNr_MenuExposureGuardSection.h"
 #include "DlssNr_MenuRuntimeGuardsSection.h"
+#include "DlssNr_MenuLowLatencySection.h"
 #include "DlssNr_MenuStuttometerSection.h"
+#include <reflex2/Menu_Reflex2Section.h>
 #include "DlssNr_ModelParameters.h"
 #include "DlssNr_SteadyValue.h"
 
@@ -1362,6 +1364,8 @@ void RenderMenu(Config* config, float menuResScale)
         RenderDiagnosticsSection(config, HelpMarker);
         RenderExposureGuardSection(config, HelpMarker);
         RenderRuntimeGuardsSection(config, HelpMarker);
+        RenderLowLatencySection(config, HelpMarker);
+        RenderReflex2Section(config, HelpMarker);
         RenderStuttometerSection(config, HelpMarker);
 
         ImGui::SeparatorText("Comparativa A/B");

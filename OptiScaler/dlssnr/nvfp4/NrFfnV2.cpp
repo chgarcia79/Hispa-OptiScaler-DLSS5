@@ -11,6 +11,9 @@
 //
 // The runtime's kernels wait for their predecessors without a time limit. So the one thing this layer must never do
 // is launch a runtime kernel whose predecessor it swallowed: see the failure handling in Launch().
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "NrLayerDevice.h"
 #include "NrFourBitPlan.h"
 #ifndef NOMINMAX
@@ -122,6 +125,7 @@ struct Device {
     std::string failure;
     NVDX_ObjectHandle module = nullptr, pack = nullptr, expand = nullptr, contract = nullptr;
     std::array<ModelWeights, 2> models;
+    std::map<std::string, ModelWeights> others; // LoadRecords(), by file
 };
 // Our buffers for one token count. Each block has its own activations and flags, so nothing of ours is ever
 // rewritten while an earlier block's kernels may still be reading it.
@@ -269,17 +273,20 @@ void LoadKernels(Device& d, ID3D12Device* device) {
     }
 }
 
-void LoadWeights(ModelWeights& m, ID3D12Device* device, const fs::path& root) {
+// ownBin, ownTxt: another model's one set of weights and its list (LoadRecords); empty: the files of `root`.
+void LoadWeights(ModelWeights& m, ID3D12Device* device, const fs::path& root, const fs::path& ownBin = {}, const fs::path& ownTxt = {}) {
     if (!m.failure.empty()) throw std::runtime_error(m.failure);
     if (m.ready) return;
     try {
+        const bool own = !ownBin.empty();
         // A package may leave the first set out: ffn_v2_trained.bin then stands in its place.
         std::error_code noFirst;
-        m.trainedIsFirst = !fs::exists(root / "ffn_v2.bin", noFirst) && fs::exists(root / "ffn_v2_trained.bin", noFirst);
-        auto blob = ReadAsset(root / (m.trainedIsFirst ? "ffn_v2_trained.bin" : "ffn_v2.bin"));
+        m.trainedIsFirst = own || (!fs::exists(root / "ffn_v2.bin", noFirst) && fs::exists(root / "ffn_v2_trained.bin", noFirst));
+        auto blob = ReadAsset(own ? ownBin : root / (m.trainedIsFirst ? "ffn_v2_trained.bin" : "ffn_v2.bin"));
         const size_t first = blob.size();
-        std::ifstream manifest(root / "ffn_v2.txt");
-        if (!manifest) throw std::runtime_error("missing NVFP4 asset " + (root / "ffn_v2.txt").string());
+        const fs::path list = own ? ownTxt : root / "ffn_v2.txt";
+        std::ifstream manifest(list);
+        if (!manifest) throw std::runtime_error("missing NVFP4 asset " + list.string());
         std::array<bool, 8> seen{};
         for (std::string line; std::getline(manifest, line);) {
             std::istringstream in(line);
@@ -336,7 +343,7 @@ void LoadWeights(ModelWeights& m, ID3D12Device* device, const fs::path& root) {
         }
         // Numbered sets (a pass-in-one model's own pairs) follow, each in the same layout.
         std::array<uint64_t, 14> setAt{};
-        for (unsigned n = 2; n < setAt.size(); ++n) {
+        for (unsigned n = 2; n < setAt.size() && !own; ++n) {
             const fs::path file = root / ("ffn_v2_set" + std::to_string(n) + ".bin");
             if (std::error_code ignored; !fs::exists(file, ignored)) continue;
             std::error_code error;
@@ -356,6 +363,7 @@ void LoadWeights(ModelWeights& m, ID3D12Device* device, const fs::path& root) {
         m.setAt = setAt;
         if (m.smallSplit || m.smallDirect) {
             auto& state = S();
+            if (own && fs::path(m.smallFile).filename() != fs::path(m.smallFile)) throw std::runtime_error("invalid small kernel name: " + m.smallFile);
             const auto code = ReadAsset(root / m.smallFile);
             NvCheck(state.createModule(device, code.data(), unsigned(code.size()), &m.smallModule), "small FFN module");
             if (m.smallDirect) {
@@ -434,6 +442,15 @@ bool SmallContract(const ModelWeights& weights, unsigned tokens, const Options& 
         opt.contractGroups == 8 && opt.contractHalves == 2 && opt.stages == 2 && opt.stepsPerStage == 2;
 }
 
+// The weights of the evaluation being recorded: the operation's own model's, or `model`'s of the asset folder.
+ModelWeights& WeightsOf(Device& d, unsigned model) {
+    const auto* own = NrFourBitPlan::Model();
+    if (!own) return d.models[model];
+    const auto found = d.others.find(own->ffn);
+    if (found == d.others.end() || !found->second.ready) throw std::runtime_error("the model's feed-forward weights are not loaded");
+    return found->second;
+}
+
 struct Original { uint64_t p[8]; unsigned dims[2]; };
 
 unsigned SharedBytes(unsigned groups, unsigned halves) {
@@ -447,7 +464,7 @@ int RecordExpand(ID3D12GraphicsCommandList* commands, ID3D12Device* device, cons
     auto& s = S();
     auto& d = s.devices[device];
     LoadKernels(d, device);
-    auto& weights = d.models[model];
+    auto& weights = WeightsOf(d, model);
     LoadWeights(weights, device, s.options.modelFolders ? s.options.assets / kModelFolder[model] : s.options.assets);
     const uint32_t tokens = o.dims[0] * o.dims[1], tiles = (tokens + 127) / 128;
     auto& session = SessionFor(device, tokens);
@@ -483,7 +500,7 @@ void RecordContract(ID3D12GraphicsCommandList* commands, ID3D12Device* device, c
     auto& d = s.devices.at(device);
     const uint32_t tokens = o.dims[0] * o.dims[1], tiles = (tokens + 127) / 128;
     auto& session = SessionFor(device, tokens);
-    const auto& weights = d.models[model];
+    const auto& weights = WeightsOf(d, model);
     const auto& w = weights.blocks[block];
     const auto& opt = s.options;
     const uint64_t set = SetAt(s, weights, opt);
@@ -542,7 +559,7 @@ NvAPI_Status __cdecl CreateFunction(ID3D12Device* device, NVDX_ObjectHandle modu
 int ChooseModel(State& s, const ListState& list) {
     if (!s.enabled || NrFourBitPlan::Paused(s.paused)) return -1;
     if (NrFourBitPlan::current) {
-        if (s.options.modelFolders && !s.modelFiles[0]) throw std::runtime_error("missing modelA/ffn_v2.txt");
+        if (s.options.modelFolders && !s.modelFiles[0] && !NrFourBitPlan::Model()) throw std::runtime_error("missing modelA/ffn_v2.txt");
         return 0;
     }
     if (!s.options.modelFolders) return 0;
@@ -697,14 +714,17 @@ NvAPI_Status __cdecl DestroyModule(ID3D12Device* device, NVDX_ObjectHandle modul
 }
 }   // namespace
 
-void BindNative(NrFourBitPlan::Operation& op, const NrFourBitPlan::Driver& driver, ID3D12Device* device,
-                const std::string& name, unsigned , int ) {
-    auto& s = S();
-    std::lock_guard guard(s.mutex);
+static void UseDriver(State& s, const NrFourBitPlan::Driver& driver) {
     if (!s.createModule) s.createModule = driver.createModule;
     if (!s.createFunction) s.createFunction = driver.createFunction;
     if (!s.destroyModule) s.destroyModule = driver.destroyModule;
     if (!s.destroyFunction) s.destroyFunction = driver.destroyFunction;
+}
+void BindNative(NrFourBitPlan::Operation& op, const NrFourBitPlan::Driver& driver, ID3D12Device* device,
+                const std::string& name, unsigned , int ) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    UseDriver(s, driver);
     Kind kind = Other;
     if (name == "cc_vit_1d_ffn_expand_publish_fp8") kind = ExpandPublish;
     else if (name == "cc_vit_1d_ffn_expand_chained_fp8") kind = ExpandChained;
@@ -873,6 +893,28 @@ void SkipPair(ID3D12GraphicsCommandList* commands) {
     if (found != s.lists.end() && !found->second.pending.active) ++found->second.nextBlock;
 }
 
+std::string LoadRecords(const NrFourBitPlan::Driver& driver, ID3D12Device* device, const fs::path& bin, const fs::path& txt) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    UseDriver(s, driver);
+    const std::string name = bin.string();
+    auto& others = s.devices[device].others;
+    try {
+        LoadWeights(others[name], device, s.options.modelFolders ? s.options.assets / kModelFolder[0] : s.options.assets, bin, txt);
+    } catch (...) {
+        others.erase(name);     // the file may be put right before the next try
+        throw;
+    }
+    return name;
+}
+
+bool Selected(const NrFourBitPlan::Operation& operation) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    const auto* t = operation.ffn.get();
+    return t && t->kind != Clear && s.enabled && !s.options.nativeMinTokens;
+}
+
 void ReleaseDevice(ID3D12Device* device) {
     auto& s = S();
     std::lock_guard guard(s.mutex);
@@ -885,10 +927,12 @@ void ReleaseDevice(ID3D12Device* device) {
         if (s.destroyFunction)
             for (auto function : {d.pack, d.expand, d.contract}) if (function) s.destroyFunction(device, function);
         if (s.destroyModule && d.module) s.destroyModule(device, d.module);
-        for (auto& m : d.models) {
+        const auto destroySmall = [&](ModelWeights& m) {
             if (s.destroyFunction) for (auto f : {m.partial, m.reduce, m.direct}) if (f) s.destroyFunction(device, f);
             if (s.destroyModule && m.smallModule) s.destroyModule(device, m.smallModule);
-        }
+        };
+        for (auto& m : d.models) destroySmall(m);
+        for (auto& [name, m] : d.others) destroySmall(m);
         s.devices.erase(found);
     }
     for (auto i = s.sessions.begin(); i != s.sessions.end();) i = i->first.first == device ? s.sessions.erase(i) : std::next(i);

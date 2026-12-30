@@ -31,16 +31,28 @@ HWND DLSSG_Dx12::Hwnd() { return _hwnd; }
 bool DLSSG_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQueue, DXGI_SWAP_CHAIN_DESC* desc,
                                  IDXGISwapChain** swapChain, bool readyToRelease)
 {
-    if (State::Instance().currentFGSwapchain != nullptr && _hwnd == desc->OutputWindow)
+    if (State::Instance().activeFgInput != FGInput::DLSSG)
+        State::Instance().gameDlssgReplacedByOwnFg.store(true, std::memory_order_release);
+
+    IDXGISwapChain* keptSwapchain =
+        State::Instance().currentFGSwapchain != nullptr
+            ? State::Instance().currentFGSwapchain
+            : (Config::Instance()->FGPreserveSwapChain.value_or_default() ? _swapChain : nullptr);
+
+    if (keptSwapchain != nullptr && _hwnd == desc->OutputWindow)
     {
         if (Config::Instance()->FGPreserveSwapChain.value_or_default())
         {
             LOG_WARN("FG swapchain already created for the same output window!");
-            auto result = State::Instance().currentFGSwapchain->ResizeBuffers(
-                              desc->BufferCount, desc->BufferDesc.Width, desc->BufferDesc.Height,
-                              desc->BufferDesc.Format, desc->Flags) == S_OK;
+            auto result = keptSwapchain->ResizeBuffers(desc->BufferCount, desc->BufferDesc.Width,
+                                                       desc->BufferDesc.Height, desc->BufferDesc.Format,
+                                                       desc->Flags) == S_OK;
 
-            *swapChain = State::Instance().currentFGSwapchain;
+            _width = desc->BufferDesc.Width;
+            _height = desc->BufferDesc.Height;
+            _gameCommandQueue = cmdQueue;
+            _swapChain = keptSwapchain;
+            *swapChain = keptSwapchain;
             return result;
         }
         // Game is creating new swapchain without releasing old one,
@@ -71,14 +83,14 @@ bool DLSSG_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQ
 
     if (StreamlineProxy::Module() == nullptr)
     {
-        LOG_ERROR("Streamline proxy can't find sl.interposer.dll!");
+        LOG_ERROR("Streamline isn't loaded, no DLSSG swapchain");
         return false;
     }
 
     if (!StreamlineProxy::IsD3D12Inited())
     {
         if (State::Instance().currentD3D12Device != nullptr &&
-            !StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device))
+            !StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device, StreamlineStartGate::kBoundedWait))
         {
             return false;
         }
@@ -132,15 +144,27 @@ bool DLSSG_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue* cmd
                                   DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
                                   IDXGISwapChain1** swapChain, bool readyToRelease)
 {
-    if (State::Instance().currentFGSwapchain != nullptr && _hwnd == hwnd)
+    if (State::Instance().activeFgInput != FGInput::DLSSG)
+        State::Instance().gameDlssgReplacedByOwnFg.store(true, std::memory_order_release);
+
+    IDXGISwapChain* keptSwapchain =
+        State::Instance().currentFGSwapchain != nullptr
+            ? State::Instance().currentFGSwapchain
+            : (Config::Instance()->FGPreserveSwapChain.value_or_default() ? _swapChain : nullptr);
+
+    if (keptSwapchain != nullptr && _hwnd == hwnd)
     {
         if (Config::Instance()->FGPreserveSwapChain.value_or_default())
         {
             LOG_WARN("FG swapchain already created for the same output window!");
-            auto result = State::Instance().currentFGSwapchain->ResizeBuffers(
-                              desc->BufferCount, desc->Width, desc->Height, desc->Format, desc->Flags) == S_OK;
+            auto result = keptSwapchain->ResizeBuffers(desc->BufferCount, desc->Width, desc->Height, desc->Format,
+                                                       desc->Flags) == S_OK;
 
-            *swapChain = (IDXGISwapChain1*) State::Instance().currentFGSwapchain;
+            _width = desc->Width;
+            _height = desc->Height;
+            _gameCommandQueue = cmdQueue;
+            _swapChain = keptSwapchain;
+            *swapChain = (IDXGISwapChain1*) keptSwapchain;
             return result;
         }
         // Game is creating new swapchain without releasing old one,
@@ -171,14 +195,14 @@ bool DLSSG_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue* cmd
 
     if (StreamlineProxy::Module() == nullptr)
     {
-        LOG_ERROR("Streamline proxy can't find sl.interposer.dll!");
+        LOG_ERROR("Streamline isn't loaded, no DLSSG swapchain");
         return false;
     }
 
     if (!StreamlineProxy::IsD3D12Inited())
     {
         if (State::Instance().currentD3D12Device != nullptr &&
-            !StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device))
+            !StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device, StreamlineStartGate::kBoundedWait))
         {
             return false;
         }
@@ -551,7 +575,14 @@ void* DLSSG_Dx12::SwapchainContext() { return (void*) 0x23372337; }
 
 DLSSG_Dx12::~DLSSG_Dx12() { Shutdown(); }
 
-bool DLSSG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount) { return true; }
+bool DLSSG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount)
+{
+    // When OptiScaler runs its own DLSS-G output without DLSS-G input, the game's DLSS-G has no say
+    if (State::Instance().activeFgInput != FGInput::DLSSG && interpolatedFrameCount == 0)
+        return true;
+
+    return true;
+}
 
 void DLSSG_Dx12::EvaluateState(ID3D12Device* device, FG_Constants& fgConstants)
 {
@@ -1154,19 +1185,17 @@ bool DLSSG_Dx12::ReleaseSwapchain(HWND hwnd)
 
     MenuOverlayDx::CleanupRenderTarget(true, NULL);
 
-    // if (_fgContext != nullptr)
-    //     DestroyFGContext();
-
-    // if (!State::Instance().isShuttingDown)
-    //{
-    //     if (_swapChainContext != nullptr)
-    //         DestroySwapchainContext();
-
-    //    _swapChainContext = nullptr;
-    //    State::Instance().currentFGSwapchain = nullptr;
-    //}
-
-    ReleaseObjects();
+    if (Config::Instance()->FGPreserveSwapChain.value_or_default() && !State::Instance().isShuttingDown &&
+        _swapChain != nullptr)
+    {
+        // Stop frame generation cleanly while keeping the DLSS-G swapchain alive for reuse (e.g. FSR FG toggle)
+        Deactivate();
+    }
+    else
+    {
+        ReleaseObjects();
+        _swapChain = nullptr;
+    }
 
     if (Config::Instance()->FGUseMutexForSwapchain.value_or_default())
     {

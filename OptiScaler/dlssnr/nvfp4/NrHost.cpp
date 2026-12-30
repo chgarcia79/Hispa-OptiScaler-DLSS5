@@ -1,5 +1,8 @@
 // Own NR pass host; see NrHost.h. Geometry rules: V2/host-spec/geom.py (checked against 19 NVIDIA traces); field
 // codes: V2/host_plan.py. Records are uploaded the way NrAmpere.cpp / NrFp8.cpp do it.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -21,9 +24,11 @@
 #include <stdexcept>
 #include <vector>
 
+#include "NrFfnV2.h"
 #include "NrHost.h"
 #include "NrHostPlan.h"
 #include "NrFourBitPlan.h"
+#include "NrNet4.h"
 #include "NrWeightUpload.h"
 
 namespace NrHost {
@@ -410,13 +415,13 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
     if (width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
         Fail("frame dimensions exceed D3D12's texture limit");
     if (width < 64 || height < 64) Fail("frame " + std::to_string(width) + "x" + std::to_string(height) + " is too small");
-    if (options.fourBit ? (set != 0 && set != 10 && set != 11 && set != 12 && set != 13) : (set < 1 || set > 7)) Fail("set " + std::to_string(set) + " does not exist");
+    if (options.fourBit && !options.model ? (set != 0 && set != 10 && set != 11 && set != 12 && set != 13) : (set < 1 || set > 7)) Fail("set " + std::to_string(set) + " does not exist");
     const std::string setName = options.recordsName + std::to_string(set);
     i->arch = Architecture(device);
     i->plan = ReadPlan<PlanLaunch>(options.plan);
     if (options.kernels.empty()) Fail("no kernel folders (NR_HOST_ASSETS)");
     // Kernel folders and their codes; the architecture rule.
-    Choices choices, mixedChoices;
+    Choices choices, mixedChoices, fp8Choices;
     std::map<int, const KernelChoice*> kernelOf;
     std::set<std::string> codes;
     for (const auto& [folder, code0] : options.kernels) {
@@ -443,6 +448,17 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
             }
     if (options.mixedOriginal && set == 0)
         ReadFolder(options.plan.parent_path() / "mixed", "sm120", mixedChoices);
+    auto& api = GetApi();
+    const NrFourBitPlan::Driver driver{api.createModule, api.createFunction, api.destroyModule, api.destroyFunction, api.launch};
+    std::shared_ptr<NrFourBitPlan::ModelRecords> model;     // null: Model A
+    if (options.fourBit && options.model) {
+        ReadFolder(options.fp8Kernels, "sm120", fp8Choices);
+        const auto& files = *options.model;
+        model = std::make_shared<NrFourBitPlan::ModelRecords>();
+        model->split = NrNet4::LoadRecords(device, NrNet4::Split, files.split);
+        model->vit = NrNet4::LoadRecords(device, NrNet4::Vit, files.vit);
+        model->ffn = NrFfnV2::LoadRecords(driver, device, files.ffn, files.ffnList);
+    }
     for (const auto& c : codes) i->kindText += (i->kindText.empty() ? "" : "+") + c;
     // The launches of this layout and their kernels.
     const std::string layout = options.layout == 3108 ? "3108" : "3109";
@@ -451,21 +467,21 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
         if (l.layout != "any" && l.layout != layout) continue;
         i->order.push_back(&l);
         if (options.fourBit) {
-            auto& api = GetApi();
-            const NrFourBitPlan::Driver driver{api.createModule, api.createFunction, api.destroyModule, api.destroyFunction, api.launch};
             auto& op = l.fourBit = std::make_unique<NrFourBitPlan::Operation>();
             op->driver = api.launch;
             const int block = l.name.starts_with("cc_tinlayout_fused_swin_") ? swinSlot++ : -1;
             op->swinSlot = block;
-            op->weightSet = set ? set : ~0u;
+            op->weightSet = set && !model ? set : ~0u;
+            op->model = model;
             NrNet4::BindNative(*op, driver, device, l.name, l.idx);
-            NrSwin4::BindNative(*op, driver, device, l.name, set, block);
+            if (!model) NrSwin4::BindNative(*op, driver, device, l.name, set, block);
             NrFfnV2::BindNative(*op, driver, device, l.name, set, block);
         }
         const bool optional = !choices.contains(l.idx) && mixedChoices.contains(l.idx);
-        const auto& available = optional ? mixedChoices : choices;
+        const bool fourBitKernel = l.fourBit && (!model || NrNet4::Selected(*l.fourBit) || NrFfnV2::Selected(*l.fourBit));
+        const auto& available = optional ? mixedChoices : model && !fourBitKernel && !choices.contains(l.idx) ? fp8Choices : choices;
         const auto found = available.find(l.idx);
-        if (l.fourBit && found == available.end()) continue; // Selected four-bit layer supplies its kernel.
+        if (fourBitKernel && found == available.end()) continue; // Selected four-bit layer supplies its kernel.
         if (found == available.end()) Fail("no kernel for launch " + std::to_string(l.idx) + " (" + l.name + ") in the kernel folders");
         const KernelChoice* pick = nullptr;
         for (const auto& c : found->second) if (!c.params || c.params == l.params) { if (pick && pick->params == l.params) continue; pick = &c; if (c.params == l.params) break; }
@@ -517,11 +533,11 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
     }
     std::sort(i->order.begin(), i->order.end(), [](const PlanLaunch* a, const PlanLaunch* b) { return a->idx < b->idx; });
     // Records: every weighted launch must have one, under the plan's kernel name.
-    if (!options.fourBit) i->records = RecordsFor(device, options.records, options.recordsName, set);
+    if (!options.fourBit || model) i->records = RecordsFor(device, options.records, options.recordsName, set);
 
     for (const auto* l : i->order)
         for (const auto& f : l->fields)
-            if (!options.fourBit && f.code == Code::Record) {
+            if (i->records && f.code == Code::Record) {
                 const auto r = i->records->offsets.find(l->idx);
                 if (r == i->records->offsets.end()) Fail(setName + ".txt has no record for launch " + std::to_string(l->idx));
                 if (r->second.second != l->name) Fail(setName + ".txt launch " + std::to_string(l->idx) + " is " + r->second.second + ", the plan's is " + l->name);
@@ -612,10 +628,11 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
     const uint64_t preparedBase = i->prepared ? i->prepared->GetGPUVirtualAddress() : 0;
     for (auto* l : i->order) {
         uint64_t record = 0;
-        if (l->fourBit) record = l->fourBit->record;
+        const bool layerRecords = l->fourBit && !model;     // the layers name Model A's records
+        if (layerRecords) record = l->fourBit->record;
         else if (i->preparedOffset.contains(l->idx)) record = preparedBase + i->preparedOffset.at(l->idx);
         else if (i->records->offsets.contains(l->idx)) record = recordBase + i->records->offsets.at(l->idx).first;
-        BindParameters(*l, geo, *i, arena, record, l->fourBit ? l->fourBit->blend : recordBase + i->records->blendAt);
+        BindParameters(*l, geo, *i, arena, record, layerRecords ? l->fourBit->blend : recordBase + i->records->blendAt);
     }
     if (!options.timing.empty()) {
         i->timingStride = unsigned(i->order.size()) + 2;
@@ -842,6 +859,22 @@ Options FourBitOptions(const fs::path& assets, bool allowMixedOriginal) {
     o.report = Env(L"NR_HOST_REPORT");
     o.trace = Env(L"NR_HOST_TRACE");
     o.timing = Env(L"NR_HOST_TIMING");
+    return o;
+}
+
+Options FourBitModelBOptions(const fs::path& assets, const fs::path& modelBFolder, unsigned modelBSet) {
+    Options o = FourBitOptions(assets, false);
+    const std::wstring n = std::to_wstring(modelBSet);
+    o.plan = modelBFolder / L"modelB_fp4.plan";
+    o.records = modelBFolder;
+    o.recordsName = "fp8b_set";
+    o.fp8Kernels = assets / L"fp8";
+    o.model = Options::ModelFiles{
+        modelBFolder / (L"split4b_set" + n + L".bin"),
+        modelBFolder / (L"vit4b_set" + n + L".bin"),
+        modelBFolder / (L"ffn4b_set" + n + L".bin"),
+        modelBFolder / (L"ffn4b_set" + n + L".txt"),
+    };
     return o;
 }
 

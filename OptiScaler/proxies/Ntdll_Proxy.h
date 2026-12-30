@@ -2,7 +2,7 @@
 
 #include "SysUtils.h"
 
-#include <detours/detours.h>
+#include "DetourPublish.h"
 
 #include <winternl.h>
 
@@ -97,27 +97,26 @@ class NtdllProxy
 
     static HMODULE Module() { return _dll; }
 
-    static PFN_RtlGetVersion Hook_RtlGetVersion(PVOID method)
+    static PFN_RtlGetVersion Hook_RtlGetVersion(PVOID method, PFN_RtlGetVersion* original = nullptr)
     {
         auto addr = o_RtlGetVersion;
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &o_RtlGetVersion);
+        if (detourResult != NO_ERROR)
+        {
+            LOG_ERROR("Failed to hook: {:X}", detourResult);
+            return nullptr;
+        }
 
         o_RtlGetVersion = addr;
         return addr;
     }
 
-    static PFN_LdrLoadDll Hook_LdrLoadDll(PVOID method)
+    static PFN_LdrLoadDll Hook_LdrLoadDll(PVOID method, PFN_LdrLoadDll* original = nullptr)
     {
         auto addr = o_LdrLoadDll;
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &o_LdrLoadDll);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -128,14 +127,11 @@ class NtdllProxy
         return addr;
     }
 
-    static PFN_LdrUnloadDll Hook_LdrUnloadDll(PVOID method)
+    static PFN_LdrUnloadDll Hook_LdrUnloadDll(PVOID method, PFN_LdrUnloadDll* original = nullptr)
     {
         auto addr = o_LdrUnloadDll;
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &o_LdrUnloadDll);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
@@ -146,14 +142,11 @@ class NtdllProxy
         return addr;
     }
 
-    static PFN_NtLoadDll Hook_NtLoadDll(PVOID method)
+    static PFN_NtLoadDll Hook_NtLoadDll(PVOID method, PFN_NtLoadDll* original = nullptr)
     {
         auto addr = o_NtLoadDll;
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = AttachAndPublish(addr, method, original, &o_NtLoadDll);
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);

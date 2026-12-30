@@ -43,6 +43,7 @@
 #include "DlssNr_Foveation3Zone.h"
 #include "DlssNr_Spatial.h"
 #include <dlssnr/DlssNr_DirectSrEnlarger.h>
+#include <dlssnr/DlssNr_ResizeWaitPolicy.h>
 #include <dlssnr/DlssNr_DynamicGovernor.h>
 #include <dlssnr/DlssNr_ModelParameters.h>
 #include <dlssnr/DlssNr_NativeBlend.h>
@@ -747,6 +748,10 @@ struct NrRetired
 };
 
 DlssNr::Retire::FenceQueue<NrRetired> g_nrRetired;
+DlssNr::Retire::CreationGuard g_primaryCreationGuard;
+DlssNr::Retire::CreationGuard g_passCreationGuard[10];
+DlssNr::FinishedSize::MismatchStreak g_postSrSizeStreak;
+bool g_postSrWasScaled = false;
 
 void WatchNrCommandList(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList)
 {
@@ -1253,13 +1258,18 @@ struct DirectSrRuntime
     uint32_t outH = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     int perfQuality = -1;
+    uint32_t builtDlssVersion = 0;
+    unsigned wantedPreset = 0;
+    unsigned actualPreset = 0;
     bool depthInverted = false;
     bool needsReset = true;
     bool sessionFailed = false;
     uint64_t createDispatch = 0;
+    DlssNr::Retire::CreationGuard creationGuard;
 
     void Release(bool parkResource)
     {
+        creationGuard.Clear();
         if (!State::Instance().isShuttingDown && NVNGXProxy::IsDx12Inited())
         {
             if (handle != nullptr && NVNGXProxy::D3D12_ReleaseFeature() != nullptr)
@@ -1282,14 +1292,28 @@ struct DirectSrRuntime
         inW = inH = outW = outH = 0;
         format = DXGI_FORMAT_UNKNOWN;
         perfQuality = -1;
+        builtDlssVersion = 0;
+        wantedPreset = 0;
+        actualPreset = 0;
         needsReset = true;
+    }
+
+    static void ApplyPresetHint(NVSDK_NGX_Parameter* p, int ngxPerfQuality, unsigned preset)
+    {
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, preset);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, preset);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, preset);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, preset);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, preset);
+        (void) ngxPerfQuality;
     }
 
     ID3D12Resource* Evaluate(ID3D12Device* dev, ID3D12GraphicsCommandList* cmdList,
                              const DlssNr::DirectSrEnlarger::Evaluation& eval, ID3D12Resource* srcColor,
                              ID3D12Resource* depthRes, ID3D12Resource* motionRes, uint32_t wIn, uint32_t hIn,
                              uint32_t wOut, uint32_t hOut, DXGI_FORMAT outFmt, bool depthInv, float mvScaleX,
-                             float mvScaleY, float preExposure, bool forceReset, uint64_t dispatchIdx)
+                             float mvScaleY, float preExposure, bool forceReset, uint64_t dispatchIdx,
+                             uint64_t submitEpoch)
     {
         if (sessionFailed || dev == nullptr || cmdList == nullptr || srcColor == nullptr || depthRes == nullptr ||
             motionRes == nullptr || cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -1300,9 +1324,14 @@ struct DirectSrRuntime
             NVNGXProxy::D3D12_EvaluateFeature() == nullptr || NVNGXProxy::D3D12_ReleaseFeature() == nullptr)
             return nullptr;
 
-        if (device != dev || handle == nullptr || params == nullptr || upscaledOutput == nullptr || inW != wIn ||
-            inH != hIn || outW != wOut || outH != hOut || format != outFmt ||
-            perfQuality != eval.ngxPerfQualityValue || depthInverted != depthInv)
+        const bool discarded = handle != nullptr && creationGuard.IsDiscarded(submitEpoch, cmdList);
+        if (discarded)
+            creationGuard.RecordDiscard();
+
+        if (discarded || device != dev || handle == nullptr || params == nullptr || upscaledOutput == nullptr ||
+            inW != wIn || inH != hIn || outW != wOut || outH != hOut || format != outFmt ||
+            perfQuality != eval.ngxPerfQualityValue || wantedPreset != eval.wantedRenderPreset ||
+            depthInverted != depthInv)
         {
             Release(device == dev);
             device = dev;
@@ -1317,6 +1346,24 @@ struct DirectSrRuntime
                 return nullptr;
             }
 
+            const uint32_t dlssVer = NVNGXProxy::LoadedDlssSnippetVersion();
+            const unsigned asked =
+                DlssNr::DirectSrEnlarger::RunnablePreset(dlssVer, eval.wantedRenderPreset, eval.cnnFallbackPreset);
+            unsigned running = DlssNr::DirectSrEnlarger::RunningPreset(dlssVer, asked);
+
+            LOG_INFO("DLSS-NR Direct DLSS SR: DLSS {}: preset {} wanted, {} asked for, {} expected to run (0 = default)",
+                     DlssNr::DirectSrEnlarger::DlssVersionText(dlssVer), eval.wantedRenderPreset, asked, running);
+            if (dlssVer == 0u)
+            {
+                static std::once_flag s_warnUnknownDlss;
+                std::call_once(s_warnUnknownDlss,
+                               []
+                               {
+                                   LOG_WARN("DLSS-NR Direct DLSS SR: loaded DLSS SR version cannot be read; preset "
+                                            "availability check is bypassed");
+                               });
+            }
+
             params->Set(NVSDK_NGX_Parameter_Width, wIn);
             params->Set(NVSDK_NGX_Parameter_Height, hIn);
             params->Set(NVSDK_NGX_Parameter_OutWidth, wOut);
@@ -1329,9 +1376,21 @@ struct DirectSrRuntime
                                              NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
                                              (depthInv ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
             params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, createFlags);
+            ApplyPresetHint(params, eval.ngxPerfQualityValue, asked);
 
-            const NVSDK_NGX_Result cr =
+            NVSDK_NGX_Result cr =
                 NVNGXProxy::D3D12_CreateFeature()(cmdList, NVSDK_NGX_Feature_SuperSampling, params, &handle);
+            if ((cr != NVSDK_NGX_Result_Success || handle == nullptr) &&
+                asked != NVSDK_NGX_DLSS_Hint_Render_Preset_Default)
+            {
+                LOG_WARN("DLSS-NR Direct DLSS SR: private DLSS preset {} unavailable (0x{:X}); retrying runtime default",
+                         asked, (uint32_t) cr);
+                handle = nullptr;
+                running = 0u;
+                ApplyPresetHint(params, eval.ngxPerfQualityValue, NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
+                cr = NVNGXProxy::D3D12_CreateFeature()(cmdList, NVSDK_NGX_Feature_SuperSampling, params, &handle);
+            }
+
             if (cr != NVSDK_NGX_Result_Success || handle == nullptr)
             {
                 LOG_WARN("DLSS-NR Direct DLSS SR: CreateFeature failed (0x{:X}), falling back to spatial resolve",
@@ -1347,15 +1406,24 @@ struct DirectSrRuntime
             outH = hOut;
             format = outFmt;
             perfQuality = eval.ngxPerfQualityValue;
+            builtDlssVersion = dlssVer;
+            wantedPreset = eval.wantedRenderPreset;
+            actualPreset = running;
             depthInverted = depthInv;
             needsReset = true;
             createDispatch = dispatchIdx;
-            LOG_INFO("DLSS-NR Direct DLSS SR: created private SuperSampling context {}x{} -> {}x{} (perf={})", wIn,
-                     hIn, wOut, hOut, eval.ngxPerfQualityValue);
+            creationGuard.RecordCreation(cmdList, submitEpoch);
+            if (const char* note = DlssNr::DirectSrEnlarger::RunningPresetNote(wantedPreset, actualPreset);
+                note[0] != '\0')
+            {
+                LOG_INFO("DLSS-NR Direct DLSS SR: {}", note);
+            }
+            LOG_INFO("DLSS-NR Direct DLSS SR: created private SuperSampling context {}x{} -> {}x{} (perf={}, preset={})",
+                     wIn, hIn, wOut, hOut, eval.ngxPerfQualityValue, actualPreset);
             return nullptr;
         }
 
-        if (dispatchIdx == createDispatch)
+        if (dispatchIdx == createDispatch || !creationGuard.IsReady(submitEpoch))
             return nullptr;
 
         params->Set(NVSDK_NGX_Parameter_Color, srcColor);
@@ -2559,12 +2627,14 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if ((g_nr.feature != nullptr || g_nr.nativeHostActive) && (resolutionChanged || tuningChanged || placementChanged))
     {
         ParkNrFeature(g_nr.feature);
+        g_primaryCreationGuard.Clear();
         g_nr.featurePendingSubmission = false;
         g_nr.nativeHostActive = false;
 
         for (unsigned int i = 0; i < 10; ++i)
         {
             ParkNrFeature(g_nr.passFeature[i]);
+            g_passCreationGuard[i].Clear();
             g_nr.passNeedsReset[i] = false;
             g_nr.passCreateFailed[i] = false;
             g_nr.passPendingSubmission[i] = false;
@@ -2800,6 +2870,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             g_nr.featurePendingSubmission = true;
             g_nr.featureCreateEpoch = frame.SubmissionEpoch;
             g_nr.featureCreateDispatch = g_nr.dispatchCounter;
+            g_primaryCreationGuard.RecordCreation(cmdList, frame.SubmissionEpoch);
             RecordBuiltTuning(cfg);
             LOG_INFO("DLSS-NR running {}: target {}x{}, model {}x{}, guides {}x{} (preset {}, intensity {}, style {}, epoch {})",
                      frame.RayReconstruction ? (frame.BeforeUpscale ? "before RR+SR" : "after RR+SR")
@@ -2822,7 +2893,22 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
     if (g_nr.featurePendingSubmission)
     {
-        if (frame.SubmissionEpoch == g_nr.featureCreateEpoch &&
+        if (g_primaryCreationGuard.IsDiscarded(frame.SubmissionEpoch, cmdList))
+        {
+            g_primaryCreationGuard.RecordDiscard();
+            ParkNrFeature(g_nr.feature);
+            g_nr.featurePendingSubmission = false;
+            EnsureSeparateOutputPassthrough();
+            device->Release();
+            return;
+        }
+
+        const bool orderedSameQueue =
+            timingQueue != nullptr && g_nrRetired.OrderedOnQueue(timingQueue) && g_primaryCreationGuard.IsSubmitted();
+        const bool readyBySubmit = DlssNr::ComposeInputReady(
+            g_primaryCreationGuard.IsReady(frame.SubmissionEpoch), orderedSameQueue, true);
+
+        if (!readyBySubmit && frame.SubmissionEpoch == g_nr.featureCreateEpoch &&
             (g_nr.dispatchCounter - g_nr.featureCreateDispatch) < 2ull)
         {
             EnsureSeparateOutputPassthrough();
@@ -2831,7 +2917,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
 
         g_nr.featurePendingSubmission = false;
-        LOG_INFO("DLSS-NR: primary feature ready after submitted epoch {}", g_nr.featureCreateEpoch);
+        const uint64_t readyEpoch = g_primaryCreationGuard.SubmitEpoch() != 0 ? g_primaryCreationGuard.SubmitEpoch()
+                                                                              : g_nr.featureCreateEpoch;
+        LOG_INFO("DLSS-NR: primary feature ready after submitted epoch {}", readyEpoch);
     }
 
     for (unsigned int pass = 1; pass < 10; ++pass)
@@ -2842,6 +2930,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (skipNgxFeature)
         {
             ParkNrFeature(g_nr.passFeature[pass]);
+            g_passCreationGuard[pass].Clear();
             g_nr.passNeedsReset[pass] = false;
             g_nr.passCreateFailed[pass] = false;
             g_nr.passPendingSubmission[pass] = false;
@@ -2853,7 +2942,22 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         if (!g_nr.passPendingSubmission[pass])
             continue;
 
-        if (frame.SubmissionEpoch == g_nr.passCreateEpoch[pass] &&
+        if (g_passCreationGuard[pass].IsDiscarded(frame.SubmissionEpoch, cmdList))
+        {
+            g_passCreationGuard[pass].RecordDiscard();
+            ParkNrFeature(g_nr.passFeature[pass]);
+            g_nr.passPendingSubmission[pass] = false;
+            EnsureSeparateOutputPassthrough();
+            device->Release();
+            return;
+        }
+
+        const bool orderedSameQueue = timingQueue != nullptr && g_nrRetired.OrderedOnQueue(timingQueue) &&
+                                      g_passCreationGuard[pass].IsSubmitted();
+        const bool readyBySubmit = DlssNr::ComposeInputReady(
+            g_passCreationGuard[pass].IsReady(frame.SubmissionEpoch), orderedSameQueue, true);
+
+        if (!readyBySubmit && frame.SubmissionEpoch == g_nr.passCreateEpoch[pass] &&
             (g_nr.dispatchCounter - g_nr.passCreateDispatch[pass]) < 2ull)
         {
             EnsureSeparateOutputPassthrough();
@@ -2862,7 +2966,10 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         }
 
         g_nr.passPendingSubmission[pass] = false;
-        LOG_INFO("DLSS-NR: feature for pass {} ready after submitted epoch {}", pass + 1, g_nr.passCreateEpoch[pass]);
+        const uint64_t readyEpoch = g_passCreationGuard[pass].SubmitEpoch() != 0
+                                        ? g_passCreationGuard[pass].SubmitEpoch()
+                                        : g_nr.passCreateEpoch[pass];
+        LOG_INFO("DLSS-NR: feature for pass {} ready after submitted epoch {}", pass + 1, readyEpoch);
     }
 
     if (g_nr.passScratch != nullptr)
@@ -2919,6 +3026,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
                     g_nr.passPendingSubmission[pass] = true;
                     g_nr.passCreateEpoch[pass] = frame.SubmissionEpoch;
                     g_nr.passCreateDispatch[pass] = g_nr.dispatchCounter;
+                    g_passCreationGuard[pass].RecordCreation(cmdList, frame.SubmissionEpoch);
                     LOG_INFO("DLSS-NR: feature for pass {} built at epoch {}; waiting for submission",
                              pass + 1, frame.SubmissionEpoch);
                 }
@@ -3812,7 +3920,8 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             directSrOut = g_directSr.Evaluate(
                 device, cmdList, directSrEval, finalAnswer, depthIn, motionIn, workWidth, workHeight, width, height,
                 colourFormat, g_nr.guideDepthInverted, g_nr.guideMvScaleX * mvToWorkX, g_nr.guideMvScaleY * mvToWorkY,
-                frame.PreExposure, g_nr.reset || frame.Reset, static_cast<uint64_t>(g_nr.dispatchCounter));
+                frame.PreExposure, g_nr.reset || frame.Reset, static_cast<uint64_t>(g_nr.dispatchCounter),
+                frame.SubmissionEpoch);
         }
         else if (directSrEval.mode != DlssNr::DirectSrEnlarger::Mode::DirectDlssSr && g_directSr.handle != nullptr)
         {
@@ -4238,9 +4347,36 @@ void EvaluateAfterUpscale(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Paramete
     frame.RayReconstruction =
         State::Instance().dlssdActive || GetResource(params, "DLSSD.Color", "DLSSD.Output") != nullptr;
     frame.ResidualAcrossRr = false;
+    // Measure age from queue submission rather than recording so ahead-of-submit engines do not skip Post-SR frames
+    const uint64_t submitAgeEpoch = g_nrRetired.LastSubmitEpoch() != 0 ? g_nrRetired.LastSubmitEpoch()
+                                                                       : State::Instance().frameCount;
     frame.SubmissionEpoch = Config::Instance()->DlssNrGameFrameAge.value_or_default()
                                 ? g_gameEvaluationEpoch.fetch_add(1, std::memory_order_relaxed) + 1
-                                : State::Instance().frameCount;
+                                : submitAgeEpoch;
+
+    // Post-SR scaled swapchain tracking (shyvortex #12): reset temporal history when transitioning between
+    // native swapchain resolution and below-screen scaled rendering with matching aspect ratio.
+    {
+        const uint32_t screenW = State::Instance().screenWidth > 1.0f
+                                     ? static_cast<uint32_t>(State::Instance().screenWidth + 0.5f)
+                                     : frame.OutputWidth;
+        const uint32_t screenH = State::Instance().screenHeight > 1.0f
+                                     ? static_cast<uint32_t>(State::Instance().screenHeight + 0.5f)
+                                     : frame.OutputHeight;
+        const auto sizeMatch =
+            DlssNr::FinishedSize::Classify({ frame.OutputWidth, frame.OutputHeight }, { screenW, screenH });
+        if (sizeMatch == DlssNr::FinishedSize::Match::Same)
+            g_postSrSizeStreak.Same();
+        const bool lastingScaled =
+            sizeMatch == DlssNr::FinishedSize::Match::Scaled && g_postSrSizeStreak.Mismatch();
+        const bool scaledNow = DlssNr::FinishedSize::Usable(sizeMatch, lastingScaled, true, false) &&
+                               sizeMatch == DlssNr::FinishedSize::Match::Scaled;
+        if (scaledNow != g_postSrWasScaled)
+        {
+            g_postSrWasScaled = scaledNow;
+            frame.Reset = true;
+        }
+    }
 
     {
         unsigned int gameReset = 0;
@@ -4735,7 +4871,12 @@ void ReleaseGameFeature(uint32_t gameFeature)
 
 void NotifyQueueSubmission(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
 {
-    g_nrRetired.OnQueueSubmission(queue, count, lists);
+    const uint64_t submitEpoch = State::Instance().frameCount;
+    g_nrRetired.OnQueueSubmission(queue, count, lists, submitEpoch);
+    g_primaryCreationGuard.NotifySubmission(count, lists, submitEpoch);
+    for (auto& passGuard : g_passCreationGuard)
+        passGuard.NotifySubmission(count, lists, submitEpoch);
+    g_directSr.creationGuard.NotifySubmission(count, lists, submitEpoch);
     DlssNr::Proxy::NotifyQueueSubmission(count, lists);
 }
 
@@ -4758,11 +4899,13 @@ void ReleaseVramNow()
 {
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
     ParkNrFeature(g_nr.feature);
+    g_primaryCreationGuard.Clear();
     g_nr.featurePendingSubmission = false;
     g_nr.nativeHostActive = false;
     for (unsigned int i = 0; i < 10; ++i)
     {
         ParkNrFeature(g_nr.passFeature[i]);
+        g_passCreationGuard[i].Clear();
         g_nr.passNeedsReset[i] = false;
         g_nr.passCreateFailed[i] = false;
         g_nr.passPendingSubmission[i] = false;
@@ -4817,6 +4960,11 @@ void Shutdown()
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
 
     g_nrRetired.FreeAll(FreeNrRetiredNow);
+    g_primaryCreationGuard.Clear();
+    for (auto& passGuard : g_passCreationGuard)
+        passGuard.Clear();
+    g_postSrSizeStreak.Same();
+    g_postSrWasScaled = false;
     g_directSr.Release(false);
     g_directSr.device = nullptr;
     g_directSr.sessionFailed = false;

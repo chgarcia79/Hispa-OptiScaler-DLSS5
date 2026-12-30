@@ -1220,6 +1220,120 @@
     <ClInclude Include="shaders\magnifier\precompile\Magnifier_Shader_Vk.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="proxies\DetourPublish.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_Nvfp4ModelBHelper.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="proxies\StreamlineStartGate.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="framegen\xefg\XeFG_UiComposition.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="framegen\xefg\XeFG_DynamicCount.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="upscalers\BridgeWaitRule.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_ResizeWaitPolicy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="low_latency\Reflex2Bridge.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="low_latency\Reflex2ExternalPolicy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_LowLatencyPreset.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_MenuLowLatencySection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\Menu_Reflex2Section.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\Reflex2NgxHelper.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\Reflex2StreamlineAdapter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\src\d3d12_helpers.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\camera_tracker.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\character_mask_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\depth_extract_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\draw_ahead.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\edge_blur_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\engine_policy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\fg_apart_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\fg_cadence.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\fg_unhud_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\framewarp_engine.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\gun_mask_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\hud_diff_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\latewarp_ngx.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\math.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\mirror_pad_r_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\mirror_pad_rgba_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\mv_camera.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\mv_camera_probe_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\raw_input.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\temporal_hud.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\temporal_hud_mask_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\temporal_hud_update_cs_bytecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reflex2\include\reflex2\types.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Config.cpp">
@@ -1851,6 +1965,39 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="dlssnr\DlssNr_GameNrRuntime.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="low_latency\Reflex2Bridge.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\camera_tracker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\fg_cadence.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\framewarp_aux_passes.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\framewarp_d3d12_resources.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\framewarp_engine.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\latewarp_ngx_d3d12.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\math.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\mv_camera.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\raw_input_win32.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="reflex2\src\temporal_hud.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>

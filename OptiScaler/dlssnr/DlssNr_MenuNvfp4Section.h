@@ -2,6 +2,7 @@
 
 #include <Config.h>
 #include <dlssnr/NrNvfp4.h>
+#include <dlssnr/DlssNr_Nvfp4ModelBHelper.h>
 #include <menu/menu_common.h>
 #include <imgui/imgui.h>
 #include <algorithm>
@@ -37,12 +38,14 @@ template <typename HelpFn> inline void RenderNvfp4PresetSelector(::Config* confi
     bool int8Enabled = config->DlssNrInt8Enabled.value_or_default();
     if (ImGui::Checkbox("Habilitar modelos INT8 (DX12 / Vulkan)", &int8Enabled))
         config->DlssNrInt8Enabled = int8Enabled;
-    helpMarker("Permite usar los 4 modelos propios INT8 (Original, 2xPass-in-one y Alternate training) sin runtime NR.");
+    helpMarker("Permite usar los 5 modelos propios INT8 (Original, 2xPass-in-one, Alternate y Preset B) sin runtime NR.");
 
     bool vkModels = config->DlssNrVulkanModelsEnabled.value_or_default();
     if (ImGui::Checkbox("Habilitar Modelos NR en Vulkan Nativo", &vkModels))
         config->DlssNrVulkanModelsEnabled = vkModels;
     helpMarker("Ejecuta INT8/NVFP4/FP8 en Vulkan nativo (requiere activar [DlssNr] Enabled=true antes de arrancar).");
+
+    Nvfp4ModelBHelper::SyncConfigPresetBWeights(config);
 
     static const char* kNames[] = {
         "Automatic (Performance / Small FP8)",
@@ -56,6 +59,7 @@ template <typename HelpFn> inline void RenderNvfp4PresetSelector(::Config* confi
         "INT8 2xPass-in-one - Alternate training",
         "INT8 Optimized (Preset B)",
         "NVFP4 Original (RTX 50 4-bit)",
+        "NVFP4 Optimized (Preset B, RTX 50 4-bit + FP8)",
         "NVFP4 2xPass-in-one (RTX 50 4-bit)",
         "NVFP4 3xPass-in-one (RTX 50 4-bit)"
     };
@@ -93,6 +97,10 @@ template <typename HelpFn> inline void RenderNvfp4PresetSelector(::Config* confi
             helpMarker("Aplica Style = Cinematic, Local Structure = 0.50, Local Tone = 0.80 y 1 pasada.");
         }
     }
+
+    unsigned enginePresetB = 0;
+    if (Nvfp4ModelBHelper::AnyActivePassUsesEnginePresetB(config, enginePresetB))
+        Nvfp4ModelBHelper::RenderEnginePresetBWeightsRow(config, enginePresetB, helpMarker);
 }
 
 inline void RenderNvfp4PassPresetCombo(const char* label, ::Config* config, uint32_t passIndex,
@@ -110,6 +118,7 @@ inline void RenderNvfp4PassPresetCombo(const char* label, ::Config* config, uint
         "INT8 2xPass-in-one - Alternate training",
         "INT8 Optimized (Preset B)",
         "NVFP4 Original",
+        "NVFP4 Optimized (Preset B)",
         "NVFP4 2xPass-in-one",
         "NVFP4 3xPass-in-one"
     };
