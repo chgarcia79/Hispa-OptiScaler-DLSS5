@@ -1776,7 +1776,7 @@ void IFeature_VkwDx12::ParkSharedResources()
     auto* parkFence = Dx12Fence;
     const auto now = GetTickCount64();
 
-    const std::array<VK_TEXTURE2D_RESOURCE_C, 6> resources { vkColor, vkMv, vkOut, vkDepth, vkReactive, vkExp };
+    std::array<VK_TEXTURE2D_RESOURCE_C, 6> resources { vkColor, vkMv, vkOut, vkDepth, vkReactive, vkExp };
     for (auto* r : { &vkColor, &vkMv, &vkOut, &vkDepth, &vkReactive, &vkExp })
         *r = {};
 
