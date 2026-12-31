@@ -1796,7 +1796,7 @@ void IFeature_VkwDx12::ParkSharedResources()
         semaphores[i * 2] = std::exchange(vkSemaphoreTextureCopy[i], VK_NULL_HANDLE);
         semaphores[i * 2 + 1] = std::exchange(vkSemaphoreCopyBack[i], VK_NULL_HANDLE);
         copyFences[i] = std::exchange(dx12FenceTextureCopy[i], nullptr);
-        copyHandles[i] = std::exchange(vkSHForTextureCopy[i], NULL);
+        copyHandles[i] = std::exchange(vkSHForTextureCopy[i], nullptr);
         lists[i] = std::exchange(Dx12CommandList[i], nullptr);
         allocators[i] = std::exchange(Dx12CommandAllocator[i], nullptr);
     }
